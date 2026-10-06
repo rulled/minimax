@@ -2202,6 +2202,248 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
               }
             };
           },
+          createVoiceClone: async function(options) {
+            options = options || {};
+            var webpackRequire = null;
+            window.webpackChunk_N_E = window.webpackChunk_N_E || [];
+            window.webpackChunk_N_E.push([['minimax-create-clone-' + Date.now()], {}, function(require) {
+              webpackRequire = require;
+            }]);
+            if (!webpackRequire?.m) return { ok: false, reason: 'minimax_api_runtime_missing' };
+
+            function findModule(marker, preferredId) {
+              if (preferredId && webpackRequire.m[preferredId]) return webpackRequire(preferredId);
+              var id = Object.keys(webpackRequire.m).find(function(k) {
+                return String(webpackRequire.m[k]).indexOf(marker) >= 0;
+              });
+              return id ? webpackRequire(id) : null;
+            }
+
+            var voiceApi = findModule('/v1/api/audio/voice/clone_v2', '89932');
+            var filesApi = findModule('/v1/api/files/request_policy', '44176');
+            var ossMod = findModule('multipartUpload', '93482');
+            var md5Mod = findModule('UI:function', '27046');
+
+            if (!voiceApi) return { ok: false, reason: 'voice_api_missing' };
+            if (!filesApi) return { ok: false, reason: 'files_api_missing' };
+            if (!ossMod) return { ok: false, reason: 'oss_mod_missing' };
+
+            var cloneV2 = Object.values(voiceApi).find(function(fn) {
+              return typeof fn === 'function' && String(fn).indexOf('/v1/api/audio/voice/clone_v2') >= 0;
+            });
+            var storeVoice = Object.values(voiceApi).find(function(fn) {
+              return typeof fn === 'function' && String(fn).indexOf('/v1/api/voice/resource/store') >= 0;
+            });
+            var getEquity = Object.values(voiceApi).find(function(fn) {
+              return typeof fn === 'function' && String(fn).indexOf('/v1/api/audio/voice/equity') >= 0;
+            });
+            var listVoices = Object.values(voiceApi).find(function(fn) {
+              return typeof fn === 'function' && String(fn).indexOf('/v1/api/audio/voice/list') >= 0;
+            });
+            var deleteVoice = Object.values(voiceApi).find(function(fn) {
+              return typeof fn === 'function' && String(fn).indexOf('/v1/api/audio/voice/delete') >= 0;
+            });
+
+            if (!cloneV2 || !storeVoice) {
+              return { ok: false, reason: 'voice_api_functions_missing' };
+            }
+
+            var requestPolicy = Object.values(filesApi).find(function(fn) {
+              return typeof fn === 'function' && String(fn).indexOf('/v1/api/files/request_policy') >= 0;
+            });
+            var policyCallback = Object.values(filesApi).find(function(fn) {
+              return typeof fn === 'function' && String(fn).indexOf('/v1/api/files/policy_callback') >= 0;
+            });
+
+            if (!requestPolicy || !policyCallback) {
+              return { ok: false, reason: 'files_api_functions_missing' };
+            }
+
+            var uploadToOss = ossMod.g || ossMod.C || Object.values(ossMod).find(function(fn) {
+              return typeof fn === 'function';
+            });
+            if (!uploadToOss) return { ok: false, reason: 'oss_upload_fn_missing' };
+
+            // 1. Quota check & auto-cleanup if slots full
+            var autoDeletedVoice = null;
+            if (getEquity) {
+              try {
+                var equity = await getEquity({});
+                var used = Number(equity?.used || 0);
+                var total = Number(equity?.total || 0);
+                if (total > 0 && used >= total) {
+                  if (options.autoCleanupIfNeeded === false || !listVoices || !deleteVoice) {
+                    return { ok: false, reason: 'voice_quota_exceeded', used: used, total: total };
+                  }
+
+                  var normalize = function(val) { return String(val || '').replace(/\s+/g, ' ').trim().toLowerCase(); };
+                  var protectedNames = new Set((Array.isArray(options.protectedVoiceNames) ? options.protectedVoiceNames : []).map(normalize).filter(Boolean));
+                  var protectedIds = new Set((Array.isArray(options.protectedVoiceIds) ? options.protectedVoiceIds : []).map(function(v) { return String(v || '').trim(); }).filter(Boolean));
+
+                  var voicesRes = await listVoices({ is_system: false, is_collect: false, page: 1, page_size: 50, filter: [], user_language: 'en' });
+                  var allCloned = Array.isArray(voicesRes?.voice_list) ? voicesRes.voice_list : [];
+                  var candidates = allCloned.filter(function(v) {
+                    var id = String(v.voice_id || '').trim();
+                    var name = normalize(v.voice_name);
+                    return id && Number(v.voice_status) === 2 && !protectedIds.has(id) && !protectedNames.has(name);
+                  }).sort(function(a, b) {
+                    return Number(a.create_time || 0) - Number(b.create_time || 0);
+                  });
+
+                  if (candidates.length === 0) {
+                    return { ok: false, reason: 'voice_quota_exceeded_no_unprotected_candidates', used: used, total: total };
+                  }
+
+                  var victim = candidates[0];
+                  var delRes = await deleteVoice({ voice_id: victim.voice_id });
+                  if (delRes?.statusInfo && Number(delRes.statusInfo.code) !== 0) {
+                    return { ok: false, reason: 'auto_cleanup_failed: ' + (delRes.statusInfo.message || 'rejected'), used: used, total: total };
+                  }
+                  autoDeletedVoice = { voiceId: String(victim.voice_id), voiceName: String(victim.voice_name) };
+                }
+              } catch (quotaErr) {
+                console.warn('[MiniMax Voice Clone] Quota check warning:', quotaErr);
+              }
+            }
+
+            // 2. Decode audio base64 into File
+            if (!options.audioBase64) return { ok: false, reason: 'audio_data_missing' };
+            var binStr = atob(options.audioBase64);
+            var binLen = binStr.length;
+            var binBytes = new Uint8Array(binLen);
+            for (var bi = 0; bi < binLen; bi++) binBytes[bi] = binStr.charCodeAt(bi);
+
+            var originName = String(options.fileName || 'voice.mp3');
+            var ext = originName.split('.').pop() || 'mp3';
+            var mime = String(options.mimeType || (ext === 'wav' ? 'audio/wav' : 'audio/mpeg'));
+            var audioBlob = new Blob([binBytes], { type: mime });
+            var audioFile = new File([audioBlob], originName, { type: mime });
+
+            // 3. Compute MD5
+            var fileMd5 = '';
+            if (md5Mod && typeof md5Mod.UI === 'function') {
+              fileMd5 = await md5Mod.UI(audioFile);
+            } else {
+              fileMd5 = 'md5-' + Date.now();
+            }
+
+            // 4. Upload to OSS
+            var uuid = 'vc-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8);
+            var policyRef = null;
+            var ossError = null;
+
+            await uploadToOss({
+              fileInfo: {
+                file: audioFile,
+                file_type: ext,
+                uuid: uuid,
+                url: ''
+              },
+              callbacks: {
+                onSuccess: async function(fi, pol) { policyRef = pol; },
+                onRetry: function(fi, err) { ossError = err; },
+                onProgress: function() {}
+              }
+            });
+
+            if (ossError || !policyRef) {
+              return { ok: false, reason: 'oss_upload_failed: ' + (ossError || 'policy_missing') };
+            }
+
+            // 5. Policy callback to register uploaded file
+            var cbRes = await policyCallback({
+              fileName: uuid + '.' + ext,
+              originFileName: originName,
+              dir: policyRef.dir,
+              endpoint: policyRef.endpoint,
+              bucketName: policyRef.bucketName,
+              size: String(audioFile.size),
+              mimeType: ext,
+              fileMd5: fileMd5,
+              fileScene: 11
+            });
+
+            var fileID = cbRes?.fileID || cbRes?.file_id || cbRes?.data?.fileID;
+            if (!fileID) {
+              return { ok: false, reason: 'policy_callback_failed: no fileID' };
+            }
+
+            // 6. Voice clone v2
+            var clonePayload = {
+              language_tag: options.languageTag || 'English',
+              files: [{
+                file_id: String(fileID),
+                file_name: originName
+              }],
+              need_noise_reduction: Boolean(options.needNoiseReduction),
+              preview_text: options.previewText || 'Hello, I am delighted to assist you with our voice services.'
+            };
+
+            var cloneRes = await cloneV2(clonePayload);
+            var interimVoice = cloneRes?.voice_info || cloneRes?.data?.voice_info;
+            if (!interimVoice) {
+              return { ok: false, reason: 'clone_v2_failed: ' + (cloneRes?.message || 'no voice_info') };
+            }
+
+            // 7. Store voice
+            var tags = [];
+            if (options.languageTag) tags.push(options.languageTag);
+            if (options.gender) tags.push(options.gender);
+
+            var storePayload = Object.assign({}, interimVoice, {
+              voice_name: String(options.voiceName || 'Custom Voice').trim(),
+              tag_list: tags,
+              voice_desc: String(options.description || ''),
+              scene: ''
+            });
+
+            var createdVoiceId = null;
+            var savedVoice = null;
+
+            try {
+              var storeRes = await storeVoice(storePayload);
+              savedVoice = storeRes?.voice_info || storeRes?.data?.voice_info;
+              createdVoiceId = savedVoice?.voice_id || storeRes?.voice_id;
+            } catch (storeErr) {
+              console.warn('[MiniMax Voice Clone] storeVoice call returned error, checking voice list:', storeErr);
+            }
+
+            // Fallback reconciliation: check listVoices for the voice we just created!
+            if (!createdVoiceId && listVoices) {
+              try {
+                var checkRes = await listVoices({ is_system: false, is_collect: false, page: 1, page_size: 10, filter: [], user_language: 'en' });
+                var recentVoices = Array.isArray(checkRes?.voice_list) ? checkRes.voice_list : [];
+                var matching = recentVoices.find(function(v) {
+                  return (String(v.voice_name || '').trim().toLowerCase() === String(storePayload.voice_name).trim().toLowerCase())
+                    || (interimVoice?.file_id && String(v.file_id || '') === String(interimVoice.file_id));
+                });
+                if (matching && matching.voice_id) {
+                  savedVoice = matching;
+                  createdVoiceId = matching.voice_id;
+                }
+              } catch (reconcileErr) {
+                console.warn('[MiniMax Voice Clone] listVoices reconciliation warning:', reconcileErr);
+              }
+            }
+
+            if (!createdVoiceId) {
+              return { ok: false, reason: 'voice_store_failed: no voice_id' };
+            }
+
+            return {
+              ok: true,
+              voice: {
+                voiceId: String(createdVoiceId),
+                voiceName: String(savedVoice?.voice_name || storePayload.voice_name),
+                sampleAudio: String(savedVoice?.sample_audio || interimVoice?.sample_audio || ''),
+                coverUrl: String(savedVoice?.cover_url || interimVoice?.cover_url || ''),
+                voiceStatus: 2,
+                createTime: Date.now(),
+                generateChannel: 1
+              },
+              autoDeletedVoice: autoDeletedVoice
+            };
+          },
 
           ensureLongTextHistoryCapture: function() {
             if (window.__minimaxLongTextHistoryCapture?.installed) {
@@ -2840,6 +3082,17 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
       } else if (request.action === 'getLongTextStatus') {
         queueParallelOperation(async () => {
           await loadLongTextState();
+          return getLongTextSummary();
+        }).then((summary) => {
+          sendResponse({ success: true, summary });
+        }).catch((error) => sendResponse({ success: false, reason: error.message }));
+      } else if (request.action === 'clearLongTextStatus' || request.action === 'resetLongTextStatus') {
+        queueParallelOperation(async () => {
+          await loadLongTextState();
+          const activeStatuses = ['queued', 'submitting', 'awaiting_match', 'pending', 'ready', 'downloading'];
+          longTextState.tasks = (longTextState.tasks || []).filter((task) => activeStatuses.includes(task.status));
+          await saveLongTextState();
+          broadcastLongTextProgress();
           return getLongTextSummary();
         }).then((summary) => {
           sendResponse({ success: true, summary });

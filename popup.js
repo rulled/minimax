@@ -1104,7 +1104,7 @@ document.addEventListener('DOMContentLoaded', async () => {
           : 'Auto');
       syncSingleBatchUi();
       await saveBatchFiles();
-      showStatus(`${batchFiles_Single.length} файл(ов) загружено`, 'success');
+      showStatus(`${formatFileCount(batchFiles_Single.length)} загружено`, 'success');
       
     } else {
       // Новая загрузка в Multi = новая сессия (очищаем предыдущие файлы и маппинги)
@@ -1120,8 +1120,9 @@ document.addEventListener('DOMContentLoaded', async () => {
       updateTotalFilesCount();
       await chrome.storage.local.set({ voiceMappings: {} });
       await chrome.runtime.sendMessage({ action: 'saveSkippedEntries', entries: [], mode: 'multi' }).catch(() => {});
+      await chrome.runtime.sendMessage({ action: 'clearLongTextStatus' }).catch(() => {});
+      renderLongTextStatus(null);
       await saveBatchFiles();
-
       for (const file of fileArray) await handleFileLoad(file, 'multi');
     }
   }
@@ -1654,7 +1655,7 @@ document.addEventListener('DOMContentLoaded', async () => {
   function updateTotalFilesCount() {
     const countEl = document.getElementById('totalFilesCount');
     if (countEl) {
-      countEl.textContent = `${batchFiles_Multi.length} файл(ов)`;
+      countEl.textContent = formatFileCount(batchFiles_Multi.length);
     }
   }
 
@@ -1704,6 +1705,177 @@ document.addEventListener('DOMContentLoaded', async () => {
       const card = createCard(entry, index + 1, exclusionSet, false);
       previewList.appendChild(card);
     });
+  }
+
+  function mapLanguageCodeToTag(code) {
+    const normalized = String(code || '').trim().toUpperCase();
+    const map = {
+      'RU': 'Russian',
+      'ES': 'Spanish',
+      'EN': 'English',
+      'FR': 'French',
+      'DE': 'German',
+      'IT': 'Italian',
+      'PT': 'Portuguese',
+      'JA': 'Japanese',
+      'KO': 'Korean',
+      'ZH': 'Chinese',
+      'PL': 'Polish',
+      'UK': 'Ukrainian',
+      'TR': 'Turkish',
+      'AR': 'Arabic'
+    };
+    return map[normalized] || 'English';
+  }
+
+  function formatReplicaCount(count) {
+    const n = Math.abs(Number(count) || 0);
+    const rem100 = n % 100;
+    const rem10 = n % 10;
+    if (rem100 >= 11 && rem100 <= 19) return `${n} реплик`;
+    if (rem10 === 1) return `${n} реплика`;
+    if (rem10 >= 2 && rem10 <= 4) return `${n} реплики`;
+    return `${n} реплик`;
+  }
+
+  function formatFileCount(count) {
+    const n = Math.abs(Number(count) || 0);
+    const rem100 = n % 100;
+    const rem10 = n % 10;
+    if (rem100 >= 11 && rem100 <= 19) return `${n} файлов`;
+    if (rem10 === 1) return `${n} файл`;
+    if (rem10 >= 2 && rem10 <= 4) return `${n} файла`;
+    return `${n} файлов`;
+  }
+
+  let offscreenCreating = null;
+  async function ensureOffscreenDocument() {
+    if (await chrome.offscreen.hasDocument()) return;
+    if (offscreenCreating) return offscreenCreating;
+    offscreenCreating = chrome.offscreen.createDocument({
+      url: 'offscreen.html',
+      reasons: ['BLOBS'],
+      justification: 'Trim video audio for MiniMax voice clone'
+    }).finally(() => {
+      offscreenCreating = null;
+    });
+    return offscreenCreating;
+  }
+
+  function fileToBase64(file) {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => {
+        const result = reader.result;
+        const base64 = typeof result === 'string' ? result.split(',')[1] || result : '';
+        resolve(base64);
+      };
+      reader.onerror = (err) => reject(err);
+      reader.readAsDataURL(file);
+    });
+  }
+
+  function getAudioDuration(file) {
+    return new Promise((resolve) => {
+      const audio = new Audio();
+      const objectUrl = URL.createObjectURL(file);
+      audio.addEventListener('loadedmetadata', () => {
+        URL.revokeObjectURL(objectUrl);
+        resolve(Number(audio.duration) || 0);
+      });
+      audio.addEventListener('error', () => {
+        URL.revokeObjectURL(objectUrl);
+        resolve(0);
+      });
+      audio.src = objectUrl;
+    });
+  }
+
+  async function handleVoiceCloneFileSelected(file, item, statusEl, inputEl, cloneButton) {
+    cloneButton.disabled = true;
+    statusEl.className = 'voice-mapping-clone-status active';
+    try {
+      const fileName = file.name || '';
+      const ext = fileName.toLowerCase().split('.').pop() || '';
+      const isVideo = ['mp4', 'mov', 'mkv', 'webm', 'avi', 'flv'].includes(ext);
+
+      let finalAudioBase64 = '';
+      let finalFileName = fileName;
+      let finalMimeType = file.type || 'audio/mpeg';
+
+      if (isVideo) {
+        statusEl.textContent = '⏳ Нарезка видео (30с через ffmpeg.wasm)...';
+        await ensureOffscreenDocument();
+        const videoBase64 = await fileToBase64(file);
+        const res = await chrome.runtime.sendMessage({
+          target: 'offscreen',
+          action: 'extractAudioFromVideo',
+          videoBase64: videoBase64,
+          durationSec: 30
+        });
+        if (!res || !res.ok) {
+          throw new Error(res?.reason || 'Не удалось нарезать видео через ffmpeg.wasm');
+        }
+        finalAudioBase64 = res.audioBase64;
+        finalFileName = 'trimmed_' + String(item.speaker || '').replace(/[^a-z0-9а-яё_-]+/gi, '_') + '.mp3';
+        finalMimeType = 'audio/mpeg';
+      } else {
+        const duration = await getAudioDuration(file);
+        if (duration > 0 && duration < 10) {
+          throw new Error('Длина аудио должна быть не менее 10 секунд (сейчас: ' + Math.round(duration) + 'с)');
+        }
+        statusEl.textContent = '⏳ Подготовка аудио...';
+        finalAudioBase64 = await fileToBase64(file);
+        finalMimeType = file.type || (ext === 'wav' ? 'audio/wav' : 'audio/mpeg');
+        finalFileName = fileName;
+      }
+
+      const prefix = String(multiVoicePrefixInput?.value || 'mp').trim();
+      const voiceName = prefix ? `${prefix} | ${item.speaker}` : item.speaker;
+
+      statusEl.textContent = `⏳ Создание клона в MiniMax AI [${voiceName}]...`;
+
+      const tab = await getActiveMinimaxTab();
+      const cloneResponse = await chrome.tabs.sendMessage(tab.id, {
+        action: 'createVoiceClone',
+        options: {
+          audioBase64: finalAudioBase64,
+          fileName: finalFileName,
+          mimeType: finalMimeType,
+          voiceName: voiceName,
+          languageTag: mapLanguageCodeToTag(item.languageCode),
+          protectedVoiceNames: getProtectedVoiceNames(),
+          protectedVoiceIds: getProtectedVoiceIds(),
+          autoCleanupIfNeeded: true
+        }
+      });
+
+      if (!cloneResponse || !cloneResponse.success || !cloneResponse.voice) {
+        throw new Error(cloneResponse?.reason || 'Сервер MiniMax не вернул запись голоса');
+      }
+
+      const createdVoice = cloneResponse.voice;
+      cachedSiteVoices = [createdVoice, ...cachedSiteVoices.filter(v => v.voiceId !== createdVoice.voiceId)];
+      await chrome.storage.local.set({ cachedSiteVoices });
+
+      applyVoiceMappingValue(item.speaker, createdVoice.voiceName, item.languageCode);
+      inputEl.value = createdVoice.voiceName;
+
+      const autoDeletedNote = cloneResponse.autoDeletedVoice
+        ? ` (освобожден слот: удален ${cloneResponse.autoDeletedVoice.voiceName})`
+        : '';
+      statusEl.textContent = `✅ Голос создан: ${createdVoice.voiceName}${autoDeletedNote}`;
+      statusEl.className = 'voice-mapping-clone-status success';
+
+      try {
+        await inspectVoiceMappingPlan(true);
+      } catch (_) {}
+    } catch (err) {
+      statusEl.textContent = `❌ Ошибка: ${err.message || String(err)}`;
+      statusEl.className = 'voice-mapping-clone-status error';
+    } finally {
+      cloneButton.disabled = false;
+    }
   }
 
   // Multi UI - Глобальный модуль голосов для всех файлов
@@ -1757,7 +1929,7 @@ document.addEventListener('DOMContentLoaded', async () => {
       div.innerHTML = `
         <div class="voice-mapping-info">
             <span class="voice-mapping-label">${item.speaker}</span>${languageBadge}
-            <span class="voice-mapping-count">${item.count || 0} реплик</span>
+            <span class="voice-mapping-count">${formatReplicaCount(item.count || 0)}</span>
         </div>
       `;
       
@@ -1791,15 +1963,42 @@ document.addEventListener('DOMContentLoaded', async () => {
       const clearButton = document.createElement('button');
       clearButton.type = 'button';
       clearButton.className = 'btn btn-outline voice-mapping-clear';
-      clearButton.textContent = 'Очистить';
+      clearButton.textContent = '✕';
+      clearButton.title = 'Очистить привязку голоса';
+      clearButton.setAttribute('aria-label', 'Очистить');
       clearButton.addEventListener('click', () => {
           input.value = '';
           applyVoiceMappingValue(item.speaker, '', item.languageCode);
       });
 
+      const cloneButton = document.createElement('button');
+      cloneButton.type = 'button';
+      cloneButton.className = 'btn btn-outline voice-mapping-clone-btn';
+      cloneButton.textContent = '🎙️ Клон';
+      cloneButton.title = 'Загрузить аудио или видео (нарезка 30с) для создания Voice Clone этого персонажа';
+
+      const fileInput = document.createElement('input');
+      fileInput.type = 'file';
+      fileInput.accept = '.mp3,.wav,.m4a,.mp4,.mov,.mkv,.webm,.avi';
+      fileInput.style.display = 'none';
+
+      const cloneStatus = document.createElement('div');
+      cloneStatus.className = 'voice-mapping-clone-status';
+
+      cloneButton.addEventListener('click', () => fileInput.click());
+      fileInput.addEventListener('change', async (e) => {
+          const file = e.target.files?.[0];
+          e.target.value = '';
+          if (!file) return;
+          await handleVoiceCloneFileSelected(file, item, cloneStatus, input, cloneButton);
+      });
+
       controls.appendChild(input);
       controls.appendChild(clearButton);
+      controls.appendChild(cloneButton);
+      controls.appendChild(fileInput);
       div.appendChild(controls);
+      div.appendChild(cloneStatus);
       div.appendChild(dataList);
       voiceMappingList.appendChild(div);
     });
@@ -1970,17 +2169,16 @@ document.addEventListener('DOMContentLoaded', async () => {
   function renderLongTextStatus(summary) {
       const targets = [longTextStatusArea, multiLongTextStatusArea].filter(Boolean);
       const data = summary || {};
-      const hasActiveTasks = data.hasActive === true;
-      const hasVisibleStatus = Number(data.queued || 0) > 0
+      const hasInFlight = Number(data.queued || 0) > 0
           || Number(data.pending || 0) > 0
-          || Number(data.ready || 0) > 0
-          || Number(data.completed || 0) > 0
-          || Number(data.failed || 0) > 0;
+          || Number(data.ready || 0) > 0;
+      const hasActiveTasks = data.hasActive === true;
+      const hasVisibleStatus = hasInFlight || hasActiveTasks;
 
       targets.forEach((target) => {
           if (!hasVisibleStatus) {
               target.style.display = 'none';
-              target.textContent = '';
+              target.innerHTML = '';
               return;
           }
           const parts = [
@@ -1990,7 +2188,28 @@ document.addEventListener('DOMContentLoaded', async () => {
           if (Number(data.queued || 0) > 0) parts.push(`${Number(data.queued)} отправляется`);
           if (Number(data.ready || 0) > 0) parts.push(`${Number(data.ready)} скачивается`);
           if (Number(data.failed || 0) > 0) parts.push(`${Number(data.failed)} ошибок`);
-          target.textContent = parts.join(' · ');
+
+          target.innerHTML = '';
+          const textSpan = document.createElement('span');
+          textSpan.style.flex = '1';
+          textSpan.textContent = parts.join(' · ');
+          target.appendChild(textSpan);
+
+          const dismissBtn = document.createElement('button');
+          dismissBtn.type = 'button';
+          dismissBtn.textContent = '✕';
+          dismissBtn.title = 'Скрыть статус Long Text';
+          dismissBtn.style.cssText = 'background:none; border:none; color:inherit; font-size:12px; cursor:pointer; padding:0 4px; margin-left:8px; opacity:0.7;';
+          dismissBtn.onmouseenter = () => { dismissBtn.style.opacity = '1'; };
+          dismissBtn.onmouseleave = () => { dismissBtn.style.opacity = '0.7'; };
+          dismissBtn.onclick = async (e) => {
+              e.stopPropagation();
+              target.style.display = 'none';
+              target.innerHTML = '';
+              await chrome.runtime.sendMessage({ action: 'clearLongTextStatus' }).catch(() => {});
+          };
+          target.appendChild(dismissBtn);
+
           target.style.display = 'flex';
       });
       [startAutomationButton, startMultiAutomationButton].filter(Boolean).forEach((button) => {
@@ -2180,6 +2399,8 @@ document.addEventListener('DOMContentLoaded', async () => {
       updateTotalFilesCount();
       
       await chrome.storage.local.set({ voiceMappings: {} });
+      await chrome.runtime.sendMessage({ action: 'clearLongTextStatus' }).catch(() => {});
+      renderLongTextStatus(null);
       await saveBatchFiles();
       await saveState();
       
