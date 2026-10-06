@@ -18,7 +18,8 @@
     "downloads",
     "scripting",
     "alarms",
-    "offscreen"
+    "offscreen",
+    "tabs"
   ],
   "host_permissions": [
     "https://www.minimax.io/audio/text-to-speech*"

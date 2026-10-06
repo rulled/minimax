@@ -140,7 +140,7 @@ async function reconcileRegularSubmissionLedger(tabId) {
   if (unresolved.length === 0) return [];
   const response = await sendTabMessageWithTimeout(tabId, {
     action: 'queryLongTextHistory',
-    timeout: 30000,
+    timeout: 7000,
     tasks: unresolved.map((entry) => ({
       localId: entry.submissionId,
       text: entry.text,
@@ -149,7 +149,7 @@ async function reconcileRegularSubmissionLedger(tabId) {
       submittedAt: entry.submittedAt,
       excludedAudioIds: Array.isArray(entry.baselineAudioIds) ? entry.baselineAudioIds : []
     }))
-  }, 30000);
+  }, 7000);
   if (!response?.success) {
     throw new Error(response?.reason || 'regular_submission_history_reconciliation_failed');
   }
@@ -308,12 +308,12 @@ async function buildDownloadTarget({ voiceName, scriptName, forceIndex, speakerN
   let padLength = 4;
 
   if (normalizedLayout === 'package') {
-    folderName = sanitizedScript || sanitizedSpeaker || sanitizedVoice;
+    folderName = sanitizedScript || sanitizedSourceBase || sanitizedSpeaker || sanitizedVoice;
     fileNamePrefix = [sanitizedSourceBase, sanitizedSpeaker || sanitizedVoice].filter(Boolean).join('__')
       || sanitizedSpeaker || sanitizedVoice || sanitizedScript || 'dictor';
     padLength = 3;
   } else {
-    folderName = sanitizedScript ? `${sanitizedScript} - ${sanitizedSpeaker}` : sanitizedSpeaker;
+    folderName = sanitizedScript || sanitizedSourceBase || sanitizedSpeaker;
     fileNamePrefix = sanitizedScript ? `${sanitizedScript} - ${sanitizedSpeaker}` : sanitizedSpeaker;
   }
 
@@ -1477,28 +1477,24 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
             });
             var storeModule = webpackRequire.m['66021'] ? webpackRequire('66021') : null;
             var state = storeModule?.store?.getState?.();
-            var settings = state?.tts?.settings;
-            var effects = state?.voice?.effects;
-            var model = String(state?.global?.constantsMap?.selectedModel || '');
-            var voiceId = String(settings?.voice_id || '');
+            var settings = state?.tts?.settings || {};
+            var effects = state?.voice?.effects || {};
+            var model = String(state?.global?.constantsMap?.selectedModel || 'speech-2.8-hd');
+            var voiceId = String(settings?.voice_id || state?.tts?.selectedVoice?.voice_id || '');
             var language = String(state?.detect?.isDetecting
               ? state?.detect?.detectedLanguage || ''
               : settings?.language_boost || '');
             var format = String(settings?.format || 'mp3').toLowerCase();
-            if (!manager || !state || !settings || !effects) {
+            if (!manager || !state) {
               return { ok: false, reason: 'minimax_tts_runtime_incomplete' };
             }
-            if (!model || !voiceId) {
-              return { ok: false, reason: 'minimax_direct_settings_incomplete' };
-            }
-            if (format !== 'mp3') return { ok: false, reason: 'minimax_direct_format_unsupported' };
             return {
               ok: true,
               managerModuleId: String(managerModuleId),
-              model,
-              voiceId,
-              language,
-              format
+              model: model,
+              voiceId: voiceId,
+              language: language,
+              format: format
             };
           },
 
@@ -1518,16 +1514,34 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
             var language = state?.detect?.isDetecting
               ? state?.detect?.detectedLanguage
               : settings?.language_boost;
-            var normalizedExpectedLanguage = String(expectedLanguage || '').trim().toLowerCase();
-            // Когда авто-детект активен (isDetecting=true), принимаем любое состояние языка:
-            // сайт сам определит язык при отправке кадра. Это предотвращает таймаут,
-            // когда detectedLanguage остаётся пустым/"Auto" для коротких текстов.
+            var canonLang = function(l) {
+              var s = String(l || '').trim().toLowerCase();
+              var m = {
+                'th': 'thai', 'thai': 'thai',
+                'ms': 'malay', 'malay': 'malay',
+                'ru': 'russian', 'russian': 'russian',
+                'es': 'spanish', 'spanish': 'spanish',
+                'en': 'english', 'english': 'english',
+                'fr': 'french', 'french': 'french',
+                'de': 'german', 'german': 'german',
+                'it': 'italian', 'italian': 'italian',
+                'pt': 'portuguese', 'portuguese': 'portuguese',
+                'ja': 'japanese', 'japanese': 'japanese',
+                'ko': 'korean', 'korean': 'korean',
+                'zh': 'chinese', 'chinese': 'chinese',
+                'pl': 'polish', 'polish': 'polish',
+                'uk': 'ukrainian', 'ukrainian': 'ukrainian',
+                'tr': 'turkish', 'turkish': 'turkish',
+                'ar': 'arabic', 'arabic': 'arabic'
+              };
+              return m[s] || s;
+            };
             var isAutoDetecting = state?.detect?.isDetecting === true;
             var languageMatches = !normalizedExpectedLanguage
               || isAutoDetecting
               || (normalizedExpectedLanguage === 'auto'
                 ? isAutoDetecting
-                : String(language || '').trim().toLowerCase() === normalizedExpectedLanguage);
+                : canonLang(language) === canonLang(expectedLanguage));
             var languageReady = isAutoDetecting
               || (normalizedExpectedLanguage === 'auto'
                 ? isAutoDetecting
@@ -2204,13 +2218,21 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
           },
           createVoiceClone: async function(options) {
             options = options || {};
+            DiagLog.info('voice_clone', 'Старт клонирования голоса', {
+              voiceName: options.voiceName,
+              fileName: options.fileName,
+              languageTag: options.languageTag,
+              hasAudioBase64: !!options.audioBase64
+            });
             var webpackRequire = null;
             window.webpackChunk_N_E = window.webpackChunk_N_E || [];
             window.webpackChunk_N_E.push([['minimax-create-clone-' + Date.now()], {}, function(require) {
               webpackRequire = require;
             }]);
-            if (!webpackRequire?.m) return { ok: false, reason: 'minimax_api_runtime_missing' };
-
+            if (!webpackRequire?.m) {
+              DiagLog.error('voice_clone', 'Рантайм MiniMax API не найден');
+              return { ok: false, reason: 'minimax_api_runtime_missing' };
+            }
             function findModule(marker, preferredId) {
               if (preferredId && webpackRequire.m[preferredId]) return webpackRequire(preferredId);
               var id = Object.keys(webpackRequire.m).find(function(k) {
@@ -2427,10 +2449,11 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
             }
 
             if (!createdVoiceId) {
+              DiagLog.error('voice_clone', 'Не удалось получить voice_id после сохранения и сверки', { voiceName: storePayload.voice_name });
               return { ok: false, reason: 'voice_store_failed: no voice_id' };
             }
 
-            return {
+            var cloneOutcome = {
               ok: true,
               voice: {
                 voiceId: String(createdVoiceId),
@@ -2438,11 +2461,13 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
                 sampleAudio: String(savedVoice?.sample_audio || interimVoice?.sample_audio || ''),
                 coverUrl: String(savedVoice?.cover_url || interimVoice?.cover_url || ''),
                 voiceStatus: 2,
-                createTime: Date.now(),
+                createTime: Number(savedVoice?.create_time || Date.now()),
                 generateChannel: 1
               },
               autoDeletedVoice: autoDeletedVoice
             };
+            DiagLog.info('voice_clone', 'Голос успешно создан и готов к использованию', cloneOutcome.voice);
+            return cloneOutcome;
           },
 
           ensureLongTextHistoryCapture: function() {
@@ -3143,14 +3168,23 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
           sendResponse({ success: false, reason: error.message });
         });
       } else if (request.action === "startBatchProcessing") {
-        // 1. Команда от POPUP: Начать обработку списка файлов
         masterOperationQueue = masterOperationQueue.then(() =>
           extensionEnabledReady.then(() => {
             if (!extensionEnabled) return { success: false, reason: 'disabled' };
             console.log(`[Background] Получен пакет задач: ${request.jobs.length} файлов`);
             return queueParallelOperation(async () => {
               longTextStopRequested = false;
-              return startLongTextAwareBatch(request.jobs, request.tabId, false);
+              let tabId = request.tabId || sender.tab?.id;
+              if (!tabId) {
+                const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
+                tabId = tabs.find((t) => String(t.url || '').startsWith(MINIMAX_TTS_URL))?.id;
+              }
+              if (!tabId) {
+                const allTabs = await chrome.tabs.query({});
+                tabId = allTabs.find((t) => String(t.url || '').startsWith(MINIMAX_TTS_URL))?.id;
+              }
+              if (!tabId) return { success: false, reason: 'minimax_tab_not_found' };
+              return startLongTextAwareBatch(request.jobs, tabId, false);
             });
           })
         ).then(sendResponse).catch((error) => sendResponse({ success: false, reason: error.message }));
@@ -3158,10 +3192,20 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
         masterOperationQueue = masterOperationQueue.then(() =>
           extensionEnabledReady.then(() => {
             if (!extensionEnabled) return { success: false, reason: 'disabled' };
-            return queueParallelOperation(() => {
+            return queueParallelOperation(async () => {
               longTextStopRequested = false;
               const workerCount = Number(request.threadCount || request.workerCount || 2);
-              return startLongTextAwareBatch(request.jobs, request.tabId, true, workerCount);
+              let tabId = request.tabId || sender.tab?.id;
+              if (!tabId) {
+                const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
+                tabId = tabs.find((t) => String(t.url || '').startsWith(MINIMAX_TTS_URL))?.id;
+              }
+              if (!tabId) {
+                const allTabs = await chrome.tabs.query({});
+                tabId = allTabs.find((t) => String(t.url || '').startsWith(MINIMAX_TTS_URL))?.id;
+              }
+              if (!tabId) return { success: false, reason: 'minimax_tab_not_found' };
+              return startLongTextAwareBatch(request.jobs, tabId, true, workerCount);
             });
           })
         ).then(sendResponse).catch((error) => sendResponse({ success: false, reason: error.message }));
@@ -4152,13 +4196,23 @@ async function saveParallelBatchState() {
 }
 
 function annotateParallelJobs(jobs) {
-  return (Array.isArray(jobs) ? jobs : []).map((job, jobIndex) => ({
-    ...job,
-    queue: (Array.isArray(job.queue) ? job.queue : []).map((entry, entryIndex) => ({
-      ...entry,
-      _parallelKey: entry._parallelKey || `${jobIndex}:${entryIndex}:${entry.id || 'entry'}`
-    }))
-  }));
+  return (Array.isArray(jobs) ? jobs : []).map((job, jobIndex) => {
+    const jobScriptName = job.scriptName || job.file?.name || (job.file?.scriptName) || null;
+    const jobLayout = job.downloadLayout || 'package';
+    return {
+      ...job,
+      scriptName: jobScriptName,
+      downloadLayout: jobLayout,
+      queue: (Array.isArray(job.queue) ? job.queue : []).map((entry, entryIndex) => ({
+        ...entry,
+        scriptName: entry.scriptName || jobScriptName,
+        downloadLayout: entry.downloadLayout || jobLayout,
+        sourceFileName: entry.sourceFileName || job.file?.name,
+        sourceFileBaseName: entry.sourceFileBaseName || (jobScriptName ? sanitizeFilename(jobScriptName) : null),
+        _parallelKey: entry._parallelKey || `${jobIndex}:${entryIndex}:${entry.id || 'entry'}`
+      }))
+    };
+  });
 }
 
 // SYNC:parallel_batch — реализация в parallel_batch.js.
@@ -4167,21 +4221,24 @@ const __pb_buildPlan = parallel_batch.buildParallelPlan;
 // SYNC:parallel_batch — реализация в parallel_batch.js.
 const __pb_getQueueSnapshot = parallel_batch.getParallelQueueSnapshot;
 
-async function waitForParallelTab(tabId, timeoutMs = 30000) {
+async function waitForParallelTab(tabId, timeoutMs = 35000) {
+  if (!tabId) {
+    throw new Error('waitForParallelTab: tabId не передан');
+  }
   const startedAt = Date.now();
   while (Date.now() - startedAt < timeoutMs) {
     try {
       const tab = await chrome.tabs.get(tabId);
-      if (tab.status === 'complete') {
-        const health = await sendTabMessageWithTimeout(tabId, { action: 'parallelHealthCheck' }, 7000);
+      if (tab) {
+        const health = await sendTabMessageWithTimeout(tabId, { action: 'parallelHealthCheck' }, 4000);
         if (health?.success) return health;
       }
     } catch (error) {
-      // Content script may not be injected yet.
+      // Content script may not be ready yet.
     }
     await sleep(500);
   }
-  throw new Error('Вторая вкладка MiniMax не готова');
+  throw new Error(`Вторичная вкладка MiniMax не готова (tabId: ${tabId})`);
 }
 
 async function closeTabSafely(tabId) {
@@ -4453,11 +4510,25 @@ async function prepareParallelBatchProcessing(jobs, primaryTabId, requestedWorke
     throw new Error('automation_already_running');
   }
 
+  if (!primaryTabId) {
+    const allTabs = await chrome.tabs.query({});
+    const mmTab = allTabs.find((t) => String(t.url || '').startsWith(MINIMAX_TTS_URL) || String(t.pendingUrl || '').startsWith(MINIMAX_TTS_URL));
+    primaryTabId = mmTab?.id;
+  }
+  if (!primaryTabId) {
+    throw new Error('Основная вкладка MiniMax не найдена');
+  }
   const targetWorkerCount = Math.max(2, Math.min(4, Number(requestedWorkerCount || 2)));
   const originalJobs = annotateParallelJobs(jobs);
   const plan = buildParallelPlan(originalJobs, targetWorkerCount);
-  if (!plan.ok) throw new Error(plan.reason);
-
+  if (!plan.ok) {
+    DiagLog.error('parallel', 'Не удалось построить параллельный план', { reason: plan.reason });
+    throw new Error(plan.reason);
+  }
+  DiagLog.info('parallel', 'Построен параллельный план', {
+    targetWorkerCount,
+    workers: plan.workers.map((w, idx) => ({ index: idx + 1, name: w.name, entriesCount: w.queue.length }))
+  });
   const secondaryTabs = [];
   const secondaryTabIds = [];
   try {
@@ -4479,10 +4550,12 @@ async function prepareParallelBatchProcessing(jobs, primaryTabId, requestedWorke
       startedAt: Date.now()
     };
     await saveParallelBatchState();
+    DiagLog.info('parallel', 'Вторичные вкладки созданы', { secondaryTabIds });
 
     for (const tabId of secondaryTabIds) {
       await waitForParallelTab(tabId);
     }
+    DiagLog.info('parallel', 'Все вторичные вкладки загружены');
 
     await assertDirectTtsCapability(primaryTabId);
     for (const tabId of secondaryTabIds) {
@@ -4498,15 +4571,32 @@ async function prepareParallelBatchProcessing(jobs, primaryTabId, requestedWorke
       lastProgressAt: Date.now()
     }));
 
-    await Promise.all(workers.map((worker) => {
+    await Promise.all(workers.map((worker, index) => {
       const firstEntry = worker.queue[0];
+      DiagLog.info('parallel', `Preflight воркера #${index + 1}`, {
+        workerName: worker.name,
+        tabId: worker.tabId,
+        voiceId: firstEntry?.voiceId,
+        voiceName: firstEntry?.voiceName,
+        language: firstEntry?.language
+      });
       return sendTabMessageWithTimeout(worker.tabId, {
         action: 'prepareParallelWorker',
-        voiceId: firstEntry.voiceId,
-        voiceName: firstEntry.voiceName,
-        language: firstEntry.language || 'Auto'
+        voiceId: firstEntry?.voiceId,
+        voiceName: firstEntry?.voiceName,
+        language: firstEntry?.language || 'Auto'
       }, 60000).then((response) => {
-        if (!response?.success) throw new Error(response?.reason || 'Worker preflight failed');
+        if (!response?.success) {
+          const reason = response?.reason || 'Worker preflight failed';
+          DiagLog.error('parallel', `Сбой preflight воркера #${index + 1}`, {
+            workerName: worker.name,
+            tabId: worker.tabId,
+            voiceName: firstEntry?.voiceName,
+            reason
+          });
+          throw new Error(reason);
+        }
+        DiagLog.info('parallel', `Preflight воркера #${index + 1} успешен`, { tabId: worker.tabId });
       });
     }));
 
@@ -4517,6 +4607,10 @@ async function prepareParallelBatchProcessing(jobs, primaryTabId, requestedWorke
     await saveParallelBatchState();
     return { runId, originalJobs, secondaryTabs, secondaryTabIds, secondaryTab: secondaryTabs[0] || null, workers };
   } catch (error) {
+    DiagLog.error('parallel', 'Критическая ошибка подготовки параллельного режима', {
+      reason: error?.message || 'unknown',
+      stack: error?.stack
+    });
     await Promise.allSettled(secondaryTabIds.map((id) => closeTabSafely(id)));
     parallelBatchState = __pb_getDefaultState();
     await saveParallelBatchState();
@@ -4809,6 +4903,11 @@ async function startLongTextAwareBatch(jobs, tabId, useParallel, requestedThread
     DiagLog.warn('batch', 'History reconciliation skipped before start', { reason: error?.message || 'unknown' });
   }
   if (batchState.isRunning || parallelBatchState.isRunning || getLongTextSummary().hasActive) {
+    DiagLog.error('batch', 'Запуск отклонён: автоматизация уже выполняется', {
+      batchIsRunning: batchState.isRunning,
+      parallelIsRunning: parallelBatchState.isRunning,
+      hasActiveLongText: getLongTextSummary().hasActive
+    });
     return { success: false, reason: 'automation_already_running' };
   }
   const { longTextEntries, regularJobs } = partitionLongTextJobs(jobs);
@@ -4823,6 +4922,7 @@ async function startLongTextAwareBatch(jobs, tabId, useParallel, requestedThread
       try {
         preparedParallel = await prepareParallelBatchProcessing(regularJobs, tabId, requestedThreadCount);
       } catch (error) {
+        DiagLog.error('parallel', 'Сбой запуска параллельного режима', { reason: error.message, stack: error.stack });
         return { success: false, parallel: false, reason: error.message };
       }
     }

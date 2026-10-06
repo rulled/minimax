@@ -273,17 +273,25 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
   }
   if (request.action === 'parallelHealthCheck') {
     if (!automation) automation = new VoiceoverAutomation();
-    Promise.all([
-      automation.waitForElement('[data-slate-editor="true"]', 5000),
-      automation.findGenerateButton()
-    ]).then(([editor, generateButton]) => {
-      sendResponse({
-        success: !!editor && !!generateButton,
-        editorReady: !!editor,
-        generateReady: !!generateButton,
-        url: location.href
-      });
-    }).catch((error) => sendResponse({ success: false, reason: error.message }));
+    (async () => {
+      try {
+        const editor = await automation.waitForElement('[data-slate-editor="true"]', 15000);
+        let generateButton = await automation.findGenerateButton();
+        if (!generateButton) {
+          await automation.sleep(800);
+          generateButton = await automation.findGenerateButton();
+        }
+        sendResponse({
+          success: !!editor,
+          ok: !!editor,
+          editorReady: !!editor,
+          generateReady: !!generateButton,
+          url: location.href
+        });
+      } catch (error) {
+        sendResponse({ success: false, reason: error?.message || 'health_check_failed' });
+      }
+    })();
     return true;
   }
   if (request.action === 'prepareParallelWorker') {
@@ -469,11 +477,20 @@ class VoiceoverAutomation {
     }
 
     async prepareParallelWorker(voiceName, voiceId, language) {
-        const editor = await this.waitForElement('[data-slate-editor="true"]', 5000);
-        const generateButton = await this.findGenerateButton();
-        if (!editor || !generateButton) throw new Error('MiniMax editor is not ready');
+        DiagLog.info('parallel', 'Воркер начинает подготовку', { voiceName, voiceId, language });
+        const editor = await this.waitForElement('[data-slate-editor="true"]', 25000);
+        let generateButton = await this.findGenerateButton();
+        if (!generateButton) {
+            await this.sleep(1000);
+            generateButton = await this.findGenerateButton();
+        }
+        if (!editor || !generateButton) {
+            DiagLog.error('parallel', 'Эдитор MiniMax не готов во вкладке воркера', { hasEditor: !!editor, hasButton: !!generateButton });
+            throw new Error('MiniMax editor is not ready');
+        }
         if (voiceName || voiceId) await this.switchVoice(voiceName || voiceId, voiceId);
         if (language) await this.ensureLanguage(language);
+        DiagLog.info('parallel', 'Воркер успешно подготовлен', { voiceName, voiceId, language });
     }
 
     startHeartbeat() {
