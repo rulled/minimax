@@ -2629,9 +2629,16 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
                 if (task.audioId) return String(item.audio_id || '') === String(task.audioId);
                 if (!task.text) return false;
                 var audioId = String(item.audio_id || '');
+                if (claimedIds.has(audioId)) return false;
                 var itemText = String(item.text || '').replace(/\s+/g, ' ').trim();
                 var taskText = String(task.text || '').replace(/\s+/g, ' ').trim();
-                return itemText === taskText && !claimedIds.has(audioId);
+                if (itemText === taskText) return true;
+                // MiniMax history API caps long text to 10,000 characters
+                if (taskText.length > 5000 && itemText.length >= 1000) {
+                  return taskText.startsWith(itemText) || itemText.startsWith(taskText)
+                    || (taskText.slice(0, 500) === itemText.slice(0, 500));
+                }
+                return false;
               });
               if (!task.audioId && task.voiceName) {
                 candidates = candidates.filter(function(item) {
