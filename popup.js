@@ -401,7 +401,13 @@ document.addEventListener('DOMContentLoaded', async () => {
     
     if (targetId === 'history') loadDownloadHistory();
     if (targetId === 'automation') activeMode = 'single';
-    if (targetId === 'multivoice') activeMode = 'multi';
+    if (targetId === 'multivoice') {
+      activeMode = 'multi';
+      if (batchFiles_Multi.length > 0 || parallelProgressCard?.classList?.contains('visible')) {
+        if (multiConfigContainer) multiConfigContainer.style.display = 'block';
+        if (batchFilesContainer_Multi && batchFiles_Multi.length > 0) batchFilesContainer_Multi.style.display = 'block';
+      }
+    }
 
     scheduleSaveUiState();
   }
@@ -1553,6 +1559,11 @@ document.addEventListener('DOMContentLoaded', async () => {
           language: f.language || getDefaultMultiLanguage(),
           excludedIds: new Set(f.excludedIds||[])
         }));
+        if (batchFiles_Multi.length > 0) {
+            if (batchFilesContainer_Multi) batchFilesContainer_Multi.style.display = 'block';
+            if (addFileButton_Multi) addFileButton_Multi.style.display = 'block';
+            if (multiConfigContainer) multiConfigContainer.style.display = 'block';
+        }
         renderBatchFilesList('multi');
         updateTotalFilesCount();
     }
@@ -2634,12 +2645,11 @@ document.addEventListener('DOMContentLoaded', async () => {
   }
 
   function hideParallelProgress() {
-      if (!parallelProgressCard) return;
-      parallelProgressCard.classList.remove('visible');
-      parallelWorkersGrid.replaceChildren();
-      parallelProgressSummary.replaceChildren();
-      parallelTerminalReason.textContent = '';
-      parallelProgressFill.style.width = '0%';
+      if (parallelProgressCard) parallelProgressCard.classList.remove('visible');
+      parallelWorkersGrid?.replaceChildren?.();
+      parallelProgressSummary?.replaceChildren?.();
+      if (parallelTerminalReason) parallelTerminalReason.textContent = '';
+      if (parallelProgressFill) parallelProgressFill.style.width = '0%';
   }
 
   function renderParallelProgress(state) {
@@ -2653,24 +2663,26 @@ document.addEventListener('DOMContentLoaded', async () => {
       const errors = Number(progress.errors || 0);
       const current = Number(progress.currentIndex || 0);
       const percentage = total > 0 ? Math.min(100, Math.round((completed / total) * 100)) : 0;
-      parallelProgressCard.classList.add('visible');
-      parallelProgressSummary.replaceChildren();
+      parallelProgressCard?.classList?.add('visible');
+      parallelProgressSummary?.replaceChildren?.();
       const phase = document.createElement('span');
       phase.textContent = state.isRunning
           ? (state.isPaused ? 'приостановлено' : 'в работе')
           : getParallelStatusLabel(state.phase);
       const summary = document.createElement('span');
       summary.textContent = `${Math.min(current, total)} / ${total} · ✓ ${completed}${errors ? ` · ! ${errors}` : ''}`;
-      parallelProgressSummary.append(phase, summary);
-      parallelProgressFill.style.width = `${percentage}%`;
-      parallelWorkersGrid.replaceChildren();
+      parallelProgressSummary?.append?.(phase, summary);
+      if (parallelProgressFill) parallelProgressFill.style.width = `${percentage}%`;
+      parallelWorkersGrid?.replaceChildren?.();
       (Array.isArray(progress.workers) ? progress.workers : []).forEach((worker, index) => {
-          parallelWorkersGrid.appendChild(renderParallelWorkerCard(worker, index));
+          const workerCard = renderParallelWorkerCard(worker, index);
+          if (workerCard) parallelWorkersGrid?.appendChild?.(workerCard);
       });
-      parallelTerminalReason.textContent = state.isRunning ? '' : (state.error || 'Параллельный пакет остановлен.');
-      parallelTerminalReason.className = `voice-source-status${state.error ? ' error' : ''}`;
+      if (parallelTerminalReason) {
+          parallelTerminalReason.textContent = state.isRunning ? '' : (state.error || 'Параллельный пакет остановлен.');
+          parallelTerminalReason.className = `voice-source-status${state.error ? ' error' : ''}`;
+      }
   }
-
   async function refreshParallelProgress() {
       const response = await chrome.runtime.sendMessage({ action: 'getParallelBatchStatus' }).catch(() => null);
       if (response?.success) renderParallelProgress(response.state);
@@ -2695,7 +2707,7 @@ document.addEventListener('DOMContentLoaded', async () => {
               progress
           });
           renderRunningProgress(progress.currentIndex || 0, progress.total || 0, true);
-          pauseAutomationButton.textContent = progress.isPaused ? 'Продолжить' : 'Пауза';
+          if (pauseAutomationButton) pauseAutomationButton.textContent = progress.isPaused ? 'Продолжить' : 'Пауза';
       }
       else if (msg.action === 'parallelBatchFallback') {
           refreshParallelProgress();
@@ -2745,8 +2757,9 @@ document.addEventListener('DOMContentLoaded', async () => {
       else if (msg.action === 'automationError') showStatus(msg.error, 'error');
       else if (msg.action === 'updateAutomationProgress') {
           const progress = msg.progress || {};
-          if (progress.isPaused) pauseAutomationButton.textContent = 'Продолжить';
-          else pauseAutomationButton.textContent = 'Пауза';
+          if (pauseAutomationButton) {
+              pauseAutomationButton.textContent = progress.isPaused ? 'Продолжить' : 'Пауза';
+          }
           
           applyCompletedCards(progress.completedIds);
           if (progress.isRunning) {
@@ -2766,14 +2779,22 @@ document.addEventListener('DOMContentLoaded', async () => {
           renderParallelProgress(parallelStatus.state);
       }
       renderLongTextStatus(longTextStatus?.summary);
+      const isParallelRunning = !!(parallelStatus?.state?.isRunning || (parallelStatus?.success && parallelStatus.state?.runId && parallelStatus.state?.phase === 'running'));
       const state = res?.state;
       if (!state) {
           const persisted = await chrome.storage.local.get(['batchState', 'parallelBatchState', 'longTextState']);
           const batchRunning = !!persisted.batchState?.isRunning;
-          const parallelRunning = !!persisted.parallelBatchState?.isRunning;
+          const parallelRunning = isParallelRunning || !!persisted.parallelBatchState?.isRunning;
           const longTextRunning = !!persisted.longTextState?.isSubmitting;
           if (batchRunning || parallelRunning || longTextRunning) {
+              if (parallelRunning && parallelStatus?.state) {
+                  renderParallelProgress(parallelStatus.state);
+              }
               showStatus('Автоматизация активна в фоне после перезапуска сервис-воркера. Управление — на вкладке MiniMax.', 'info');
+              if (parallelRunning) {
+                  activeMode = 'multi';
+                  switchTab('multivoice');
+              }
               setRunningState();
               return true;
           }
@@ -2784,10 +2805,10 @@ document.addEventListener('DOMContentLoaded', async () => {
       if (Array.isArray(state.excludedIds)) excludedIds = new Set(state.excludedIds);
       if (Array.isArray(state.multiExcludedIds)) multiExcludedIds = new Set(state.multiExcludedIds);
       if (state.fileName) {
-          fileName.textContent = state.fileName;
-          multiFileName.textContent = state.fileName;
+          if (fileName) fileName.textContent = state.fileName;
+          if (multiFileName) multiFileName.textContent = state.fileName;
       }
-      const restoredMode = batchStatus?.runtime?.mode || state.mode;
+      const restoredMode = (isParallelRunning ? 'multi' : null) || batchStatus?.runtime?.mode || state.mode;
       if (restoredMode) {
           activeMode = restoredMode;
           switchTab(activeMode === 'multi' ? 'multivoice' : 'automation');
@@ -2824,7 +2845,7 @@ document.addEventListener('DOMContentLoaded', async () => {
       renderMultiVoiceUI();
 
       const isRunningByState = !!state.progress?.isRunning;
-      const isRunning = batchStatus?.success ? !!batchStatus.isRunning : isRunningByState;
+      const isRunning = (batchStatus?.success ? !!batchStatus.isRunning : isRunningByState) || isParallelRunning;
 
       if (!isRunning && isRunningByState) {
           chrome.runtime.sendMessage({
@@ -2834,12 +2855,13 @@ document.addEventListener('DOMContentLoaded', async () => {
       }
 
       if (isRunning) {
-          if (activeMode === 'multi') multiConfigContainer.style.display = 'block';
+          if (activeMode === 'multi' && multiConfigContainer) multiConfigContainer.style.display = 'block';
           setRunningState();
-          const runtimeProgress = batchStatus?.runtime || state.progress || {};
-          pauseAutomationButton.textContent = runtimeProgress.isPaused ? 'Продолжить' : 'Пауза';
-          applyCompletedCards(state.progress?.completedIds);
-          renderRunningProgress(runtimeProgress.currentIndex, runtimeProgress.total, true);
+          const runtimeProgress = batchStatus?.runtime || parallelStatus?.state?.progress || state.progress || {};
+          const isPaused = parallelStatus?.state?.isPaused ?? runtimeProgress.isPaused;
+          if (pauseAutomationButton) pauseAutomationButton.textContent = isPaused ? 'Продолжить' : 'Пауза';
+          applyCompletedCards(state.progress?.completedIds || parallelStatus?.state?.progress?.completedIds);
+          renderRunningProgress(runtimeProgress.currentIndex || 0, runtimeProgress.total || 0, true);
       }
 
       return isRunning;

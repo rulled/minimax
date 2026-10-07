@@ -1,6 +1,10 @@
-﻿// Храним состояние расширения
-let extensionEnabled = false;
+﻿// Идемпотентная защита от повторного внедрения скрипта
+if (typeof window !== 'undefined') {
+  window.__minimaxContentScriptInjected = true;
+}
 
+// Храним состояние расширения
+var extensionEnabled = false;
 // Глобальные ошибки контент-скрипта — в диагностический журнал (diag_log.js грузится раньше по манифесту)
 window.addEventListener('error', (event) => {
   try {
@@ -12,22 +16,21 @@ window.addEventListener('unhandledrejection', (event) => {
     DiagLog.error('content', 'Unhandled rejection', { reason: event.reason?.message || String(event.reason) });
   } catch (_) {}
 });
-let isInitialized = false;
-let automationOverrideIndex = null;
-let automationOverrideSpeaker = null; 
-let automationOverrideScriptName = null; 
-let currentAutomationMode = 'single'; 
-
+var isInitialized = false;
+var automationOverrideIndex = null;
+var automationOverrideSpeaker = null; 
+var automationOverrideScriptName = null; 
+var currentAutomationMode = 'single'; 
 // Сохранение пропущенных записей
-let skippedEntriesBuffer = [];
-const MAX_ENTRY_ATTEMPTS = 3;
-const AUTOMATION_HEARTBEAT_MS = 45000;
+var skippedEntriesBuffer = [];
+var MAX_ENTRY_ATTEMPTS = 3;
+var AUTOMATION_HEARTBEAT_MS = 45000;
 // Код MiniMax 2600018 — «Your request is too frequent». Приходит ДО списания
 // (disposition='rejected', ledger освобождается), поэтому реплику можно
 // безопасно переотправить. Наблюдение 25.09: паузы ~10 с хватает.
-const RATE_LIMIT_CODE = 2600018;
-const RATE_LIMIT_WAIT_MS = 10000;
-const RATE_LIMIT_MAX_ATTEMPTS = 20;
+var RATE_LIMIT_CODE = 2600018;
+var RATE_LIMIT_WAIT_MS = 10000;
+var RATE_LIMIT_MAX_ATTEMPTS = 20;
 
 function isRateLimitRejection(result) {
     if (!result) return false;
@@ -47,7 +50,7 @@ async function initialize() {
   }
 }
 
-const initializationReady = initialize();
+var initializationReady = initialize();
 
 chrome.storage.onChanged.addListener((changes, area) => {
   if (area === 'local' && changes.extensionEnabled) {
@@ -81,8 +84,8 @@ function sanitizeFilenamePart(value) {
     .slice(0, 100);
 }
 
-let lastClickTime = 0;
-const CLICK_DEBOUNCE_MS = 300;
+var lastClickTime = 0;
+var CLICK_DEBOUNCE_MS = 300;
 
 async function handleClick(event) {
   // --- ВАЖНЫЙ ФИКС: Игнорируем клики от робота ---
@@ -174,7 +177,7 @@ document.addEventListener('click', handleClick, true);
 // AUTOMATION CLASS
 // ============================================
 
-let automation = null;
+var automation = null;
 
 chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
   if (request.action === 'startAutomation') {
@@ -423,7 +426,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
   }
 });
 
-class VoiceoverAutomation {
+var VoiceoverAutomation = class VoiceoverAutomation {
     constructor() {
         this.queue = [];
         this.currentIndex = 0;

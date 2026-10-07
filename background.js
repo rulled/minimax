@@ -1514,6 +1514,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
             var language = state?.detect?.isDetecting
               ? state?.detect?.detectedLanguage
               : settings?.language_boost;
+            var normalizedExpectedLanguage = String(expectedLanguage || '').trim().toLowerCase();
             var canonLang = function(l) {
               var s = String(l || '').trim().toLowerCase();
               var m = {
