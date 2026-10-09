@@ -2220,7 +2220,11 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
           createVoiceClone: async function(options) {
             options = options || {};
             var sleep = function(ms) { return new Promise(function(r) { setTimeout(r, ms); }); };
-            DiagLog.info('voice_clone', 'Старт клонирования голоса', {
+            var safeLog = function(level, msg, data) {
+              if (typeof DiagLog !== 'undefined') DiagLog[level]?.('voice_clone', msg, data);
+              else console.log('[voice_clone]', msg, data || '');
+            };
+            safeLog('info', 'Старт клонирования голоса', {
               voiceName: options.voiceName,
               fileName: options.fileName,
               languageTag: options.languageTag,
@@ -2232,7 +2236,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
               webpackRequire = require;
             }]);
             if (!webpackRequire?.m) {
-              DiagLog.error('voice_clone', 'Рантайм MiniMax API не найден');
+              safeLog('error', 'Рантайм MiniMax API не найден');
               return { ok: false, reason: 'minimax_api_runtime_missing' };
             }
             function findModule(marker, preferredId) {
@@ -2459,7 +2463,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
             }
 
             if (!createdVoiceId) {
-              DiagLog.error('voice_clone', 'Не удалось получить voice_id после сохранения и сверки', { voiceName: storePayload.voice_name });
+              safeLog('error', 'Не удалось получить voice_id после сохранения и сверки', { voiceName: storePayload.voice_name });
               return { ok: false, reason: 'voice_store_failed: no voice_id' };
             }
 
@@ -2476,7 +2480,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
               },
               autoDeletedVoice: autoDeletedVoice
             };
-            DiagLog.info('voice_clone', 'Голос успешно создан и готов к использованию', cloneOutcome.voice);
+            safeLog('info', 'Голос успешно создан и готов к использованию', cloneOutcome.voice);
             return cloneOutcome;
           },
 

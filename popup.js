@@ -1772,6 +1772,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     });
     return offscreenCreating;
   }
+  window.ensureOffscreenDocument = ensureOffscreenDocument;
 
   function storeBlobInIndexedDb(blob) {
     return new Promise((resolve, reject) => {
@@ -1794,6 +1795,8 @@ document.addEventListener('DOMContentLoaded', async () => {
       req.onerror = () => reject(req.error);
     });
   }
+  window.storeBlobInIndexedDb = storeBlobInIndexedDb;
+
 
   function fileToBase64(file) {
     return new Promise((resolve, reject) => {
