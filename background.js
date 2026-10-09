@@ -2435,18 +2435,19 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
             try {
               var storeRes = await storeVoice(storePayload);
               savedVoice = storeRes?.voice_info || storeRes?.data?.voice_info;
-              createdVoiceId = savedVoice?.voice_id || storeRes?.voice_id;
+              createdVoiceId = savedVoice?.voice_id || storeRes?.voice_id || storeRes?.data?.voice_id || (typeof storeRes === 'string' ? storeRes : null);
             } catch (storeErr) {
               console.warn('[MiniMax Voice Clone] storeVoice call returned error, checking voice list:', storeErr);
             }
 
             // Fallback reconciliation: check listVoices for the voice we just created (with retry for indexing delay)!
             if (!createdVoiceId && listVoices) {
-              for (var attempt = 0; attempt < 5 && !createdVoiceId; attempt++) {
-                if (attempt > 0) await sleep(800);
+              for (var attempt = 0; attempt < 10 && !createdVoiceId; attempt++) {
+                if (attempt > 0) await sleep(1000);
                 try {
-                  var checkRes = await listVoices({ is_system: false, is_collect: false, page: 1, page_size: 20, filter: [], user_language: 'en' });
-                  var recentVoices = Array.isArray(checkRes?.voice_list) ? checkRes.voice_list : [];
+                  var checkRes = await listVoices({ is_system: false, is_collect: false, page: 1, page_size: 100, filter: [], user_language: 'en' });
+                  var recentVoices = Array.isArray(checkRes?.voice_list) ? checkRes.voice_list
+                    : (Array.isArray(checkRes?.data?.voice_list) ? checkRes.data.voice_list : (Array.isArray(checkRes) ? checkRes : []));
                   var matching = recentVoices.find(function(v) {
                     return (String(v.voice_name || '').trim().toLowerCase() === String(storePayload.voice_name).trim().toLowerCase())
                       || (interimVoice?.file_id && String(v.file_id || '') === String(interimVoice.file_id));

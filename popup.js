@@ -1910,6 +1910,7 @@ document.addEventListener('DOMContentLoaded', async () => {
       cachedSiteVoices = [createdVoice, ...cachedSiteVoices.filter(v => v.voiceId !== createdVoice.voiceId)];
       await chrome.storage.local.set({ cachedSiteVoices });
 
+      syncCachedVoicesToAllInputs(createdVoice);
       applyVoiceMappingValue(item.speaker, createdVoice.voiceName, item.languageCode);
       inputEl.value = createdVoice.voiceName;
 
@@ -1929,6 +1930,33 @@ document.addEventListener('DOMContentLoaded', async () => {
       cloneButton.disabled = false;
     }
   }
+  function syncCachedVoicesToAllInputs(newVoice) {
+    const datalists = document.querySelectorAll('datalist[id^="siteVoiceOptions-"]');
+    datalists.forEach(dl => {
+      let exists = false;
+      for (let i = 0; i < dl.options.length; i++) {
+        if (dl.options[i].value === newVoice.voiceName) {
+          exists = true;
+          break;
+        }
+      }
+      if (!exists) {
+        const opt = document.createElement('option');
+        opt.value = newVoice.voiceName;
+        dl.insertBefore(opt, dl.firstChild);
+      }
+    });
+
+    const inputs = document.querySelectorAll('.voice-mapping-input');
+    inputs.forEach(inp => {
+      if (!inp.placeholder || inp.placeholder.includes('Обновить')) {
+        inp.placeholder = 'Выберите голос из My Voices...';
+      }
+    });
+
+    renderSiteVoicesStatus(cachedSiteVoices.length ? `Загружено голосов: ${cachedSiteVoices.length}` : '', 'success');
+  }
+
 
   // Multi UI - Глобальный модуль голосов для всех файлов
   function renderMultiVoiceUI() {
