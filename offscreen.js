@@ -48,6 +48,31 @@ function uint8ArrayToBase64(bytes) {
   return btoa(binary);
 }
 
+function getBlobFromIndexedDb(key) {
+  return new Promise((resolve, reject) => {
+    const req = indexedDB.open('MiniMaxMediaBridge', 1);
+    req.onupgradeneeded = (e) => {
+      const db = e.target.result;
+      if (!db.objectStoreNames.contains('blobs')) {
+        db.createObjectStore('blobs');
+      }
+    };
+    req.onsuccess = (e) => {
+      const db = e.target.result;
+      const tx = db.transaction('blobs', 'readwrite');
+      const store = tx.objectStore('blobs');
+      const getReq = store.get(key);
+      getReq.onsuccess = () => {
+        const blob = getReq.result;
+        store.delete(key);
+        resolve(blob);
+      };
+      getReq.onerror = () => reject(getReq.error);
+    };
+    req.onerror = () => reject(req.error);
+  });
+}
+
 chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
   if (request.target !== 'offscreen' && request.action !== 'extractAudioFromVideo') {
     return false;
@@ -60,12 +85,17 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
         const durationSec = Math.max(10, Math.min(300, Number(request.durationSec) || 30));
 
         let inputBytes;
-        if (typeof request.videoBase64 === 'string') {
+        if (request.dbKey) {
+          const blob = await getBlobFromIndexedDb(request.dbKey);
+          if (!blob) throw new Error('IndexedDB blob not found: ' + request.dbKey);
+          const buf = await blob.arrayBuffer();
+          inputBytes = new Uint8Array(buf);
+        } else if (typeof request.videoBase64 === 'string') {
           inputBytes = base64ToUint8Array(request.videoBase64);
         } else if (request.videoArray) {
           inputBytes = new Uint8Array(request.videoArray);
         } else {
-          throw new Error('Missing video data (videoBase64 or videoArray)');
+          throw new Error('Missing video data (dbKey, videoBase64 or videoArray)');
         }
 
         const inputFileName = 'input_video_' + Date.now();

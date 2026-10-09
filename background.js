@@ -2419,6 +2419,10 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
               voice_desc: String(options.description || ''),
               scene: ''
             });
+            delete storePayload.voice_id;
+            delete storePayload.parent_voice_id;
+            delete storePayload.create_time;
+            delete storePayload.update_time;
 
             var createdVoiceId = null;
             var savedVoice = null;
@@ -2431,21 +2435,25 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
               console.warn('[MiniMax Voice Clone] storeVoice call returned error, checking voice list:', storeErr);
             }
 
-            // Fallback reconciliation: check listVoices for the voice we just created!
+            // Fallback reconciliation: check listVoices for the voice we just created (with retry for indexing delay)!
             if (!createdVoiceId && listVoices) {
-              try {
-                var checkRes = await listVoices({ is_system: false, is_collect: false, page: 1, page_size: 10, filter: [], user_language: 'en' });
-                var recentVoices = Array.isArray(checkRes?.voice_list) ? checkRes.voice_list : [];
-                var matching = recentVoices.find(function(v) {
-                  return (String(v.voice_name || '').trim().toLowerCase() === String(storePayload.voice_name).trim().toLowerCase())
-                    || (interimVoice?.file_id && String(v.file_id || '') === String(interimVoice.file_id));
-                });
-                if (matching && matching.voice_id) {
-                  savedVoice = matching;
-                  createdVoiceId = matching.voice_id;
+              for (var attempt = 0; attempt < 5 && !createdVoiceId; attempt++) {
+                if (attempt > 0) await sleep(800);
+                try {
+                  var checkRes = await listVoices({ is_system: false, is_collect: false, page: 1, page_size: 20, filter: [], user_language: 'en' });
+                  var recentVoices = Array.isArray(checkRes?.voice_list) ? checkRes.voice_list : [];
+                  var matching = recentVoices.find(function(v) {
+                    return (String(v.voice_name || '').trim().toLowerCase() === String(storePayload.voice_name).trim().toLowerCase())
+                      || (interimVoice?.file_id && String(v.file_id || '') === String(interimVoice.file_id));
+                  });
+                  if (matching && matching.voice_id) {
+                    savedVoice = matching;
+                    createdVoiceId = matching.voice_id;
+                    break;
+                  }
+                } catch (reconcileErr) {
+                  console.warn('[MiniMax Voice Clone] listVoices reconciliation warning:', reconcileErr);
                 }
-              } catch (reconcileErr) {
-                console.warn('[MiniMax Voice Clone] listVoices reconciliation warning:', reconcileErr);
               }
             }
 

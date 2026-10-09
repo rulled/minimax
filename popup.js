@@ -1773,6 +1773,28 @@ document.addEventListener('DOMContentLoaded', async () => {
     return offscreenCreating;
   }
 
+  function storeBlobInIndexedDb(blob) {
+    return new Promise((resolve, reject) => {
+      const req = indexedDB.open('MiniMaxMediaBridge', 1);
+      req.onupgradeneeded = (e) => {
+        const db = e.target.result;
+        if (!db.objectStoreNames.contains('blobs')) {
+          db.createObjectStore('blobs');
+        }
+      };
+      req.onsuccess = (e) => {
+        const db = e.target.result;
+        const tx = db.transaction('blobs', 'readwrite');
+        const store = tx.objectStore('blobs');
+        const key = 'input_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6);
+        store.put(blob, key);
+        tx.oncomplete = () => resolve(key);
+        tx.onerror = () => reject(tx.error);
+      };
+      req.onerror = () => reject(req.error);
+    });
+  }
+
   function fileToBase64(file) {
     return new Promise((resolve, reject) => {
       const reader = new FileReader();
@@ -1817,13 +1839,29 @@ document.addEventListener('DOMContentLoaded', async () => {
       if (isVideo) {
         statusEl.textContent = '⏳ Нарезка видео (30с через ffmpeg.wasm)...';
         await ensureOffscreenDocument();
-        const videoBase64 = await fileToBase64(file);
-        const res = await chrome.runtime.sendMessage({
-          target: 'offscreen',
-          action: 'extractAudioFromVideo',
-          videoBase64: videoBase64,
-          durationSec: 30
-        });
+        let res = null;
+        try {
+          const dbKey = await storeBlobInIndexedDb(file);
+          res = await chrome.runtime.sendMessage({
+            target: 'offscreen',
+            action: 'extractAudioFromVideo',
+            dbKey: dbKey,
+            durationSec: 30
+          });
+        } catch (dbErr) {
+          // Fallback to base64 if small enough
+          if (file.size < 40 * 1024 * 1024) {
+            const videoBase64 = await fileToBase64(file);
+            res = await chrome.runtime.sendMessage({
+              target: 'offscreen',
+              action: 'extractAudioFromVideo',
+              videoBase64: videoBase64,
+              durationSec: 30
+            });
+          } else {
+            throw dbErr;
+          }
+        }
         if (!res || !res.ok) {
           throw new Error(res?.reason || 'Не удалось нарезать видео через ffmpeg.wasm');
         }
