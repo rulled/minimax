@@ -1726,14 +1726,15 @@ var VoiceoverAutomation = class VoiceoverAutomation {
                 new Promise((_, reject) => setTimeout(() => reject(new Error('bridge_timeout')), timeout))
             ]);
             if (!response || !response.success) {
-                this.error('Bridge call failed: ' + (response && response.reason || 'unknown'));
-                return null;
+                const reason = response && response.reason ? response.reason : 'unknown';
+                this.error('Bridge call failed: ' + reason);
+                return { ok: false, reason: reason };
             }
             return response.result;
         } catch (error) {
             if (error?.message === 'bridge_timeout') {
                 this.error('Bridge call failed: bridge_timeout');
-                return null;
+                return { ok: false, reason: 'bridge_timeout' };
             }
             throw error;
         }

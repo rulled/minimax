@@ -2219,6 +2219,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
           },
           createVoiceClone: async function(options) {
             options = options || {};
+            var sleep = function(ms) { return new Promise(function(r) { setTimeout(r, ms); }); };
             DiagLog.info('voice_clone', 'Старт клонирования голоса', {
               voiceName: options.voiceName,
               fileName: options.fileName,
