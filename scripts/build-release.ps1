@@ -24,13 +24,15 @@ $includeFiles = @(
   "diag_log.js",
   "parallel_batch.js",
   "voice_mapping.js",
+  "offscreen.html",
+  "offscreen.js",
   "README.md"
 )
 
 $includeDirectories = @(
-  "icons"
+  "icons",
+  "vendor"
 )
-
 New-Item -ItemType Directory -Path $distDir -Force | Out-Null
 
 if (Test-Path $stagingDir) {
