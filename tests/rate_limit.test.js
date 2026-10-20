@@ -135,6 +135,7 @@ test('неоднозначная оплата по-прежнему остана
   const { __VoiceoverAutomation: Automation } = loadAutomation();
   const automation = new Automation();
   automation.sleep = async () => {};
+  automation.queryLongTextHistory = async () => ({ ok: true, matches: [] });
   automation.processEntry = async (entry) => {
     entry.paidSubmissionStarted = true; // ответ потерян: возможно, уже списалось
     throw new Error('Direct generation may have been accepted: minimax_direct_response_timeout');
@@ -144,4 +145,95 @@ test('неоднозначная оплата по-прежнему остана
 
   await assert.rejects(() => automation.processQueue(), /may have been accepted/);
   assert.equal(automation.queue[1].status, undefined, 'вторая реплика не должна отправляться');
+  assert.equal(automation.paidRetriesUsed, 3, 'должно быть использовано ровно 3 платных повтора');
+});
+
+test('неоднозначная оплата: успешный платный повтор завершает реплику и очередь', async () => {
+  const { __VoiceoverAutomation: Automation } = loadAutomation();
+  const automation = new Automation();
+  automation.sleep = async () => {};
+  automation.queryLongTextHistory = async () => ({ ok: true, matches: [] });
+  const attempts = new Map();
+  const completed = [];
+  automation.processEntry = async (entry) => {
+    const attempt = (attempts.get(entry.speaker) || 0) + 1;
+    attempts.set(entry.speaker, attempt);
+    if (entry.speaker === 'Диктор' && attempt === 1) {
+      entry.paidSubmissionStarted = true;
+      entry.submissionId = 'sub-test-1';
+      throw new Error('Direct generation may have been accepted: minimax_direct_generation_timeout');
+    }
+    completed.push(entry.speaker);
+  };
+  automation.queue = [{ speaker: 'Диктор', text: 'a' }, { speaker: 'Доктор', text: 'b' }];
+  automation.isRunning = true;
+
+  await automation.processQueue();
+  assert.equal(attempts.get('Диктор'), 2, 'Диктор должен повториться один раз');
+  assert.deepEqual(completed, ['Диктор', 'Доктор'], 'очередь должна полностью завершиться');
+  assert.equal(automation.paidRetriesUsed, 1, 'должен быть учтён 1 платный повтор');
+  assert.equal(automation.queue[0].status, 'completed');
+  assert.equal(automation.queue[0].paidSubmissionStarted, false);
+});
+
+test('неоднозначная оплата: восстановление из History предотвращает повторную генерацию', async () => {
+  const { __VoiceoverAutomation: Automation } = loadAutomation();
+  const automation = new Automation();
+  automation.sleep = async () => {};
+  automation.reconcileDirectAudioWithHistory = async (entry) => {
+    return {
+      audioId: 'audio-history-999',
+      audioUrl: 'https://cdn.minimax.io/audio999.mp3',
+      status: 0
+    };
+  };
+  let processAttempts = 0;
+  automation.processEntry = async (entry) => {
+    processAttempts++;
+    entry.paidSubmissionStarted = true;
+    entry.submissionId = 'sub-test-history';
+    throw new Error('Direct generation may have been accepted: minimax_direct_generation_timeout');
+  };
+  automation.queue = [{ speaker: 'Диктор', text: 'a' }];
+  automation.isRunning = true;
+
+  await automation.processQueue();
+  assert.equal(processAttempts, 1, 'не должно быть повторного вызова processEntry при успешном history recovery');
+  assert.equal(automation.paidRetriesUsed, 0, 'платные повторы не должны расходоваться при history recovery');
+  assert.equal(automation.queue[0].status, 'completed');
+  assert.equal(automation.queue[0].paidSubmissionStarted, false);
+});
+
+test('платные повторы ограничены 3 на всю очередь', async () => {
+  const { __VoiceoverAutomation: Automation } = loadAutomation();
+  const automation = new Automation();
+  automation.sleep = async () => {};
+  automation.queryLongTextHistory = async () => ({ ok: true, matches: [] });
+  const attempts = new Map();
+  automation.processEntry = async (entry) => {
+    const attempt = (attempts.get(entry.speaker) || 0) + 1;
+    attempts.set(entry.speaker, attempt);
+    if (attempt === 1) {
+      entry.paidSubmissionStarted = true;
+      throw new Error('Direct generation may have been accepted: timeout');
+    }
+  };
+  automation.queue = [
+    { speaker: 'Реплика 1', text: 'a' },
+    { speaker: 'Реплика 2', text: 'b' },
+    { speaker: 'Реплика 3', text: 'c' },
+    { speaker: 'Реплика 4', text: 'd' }
+  ];
+  automation.isRunning = true;
+
+  await assert.rejects(() => automation.processQueue(), /paid retries exhausted/);
+  assert.equal(automation.paidRetriesUsed, 3, 'ровно 3 платных повтора израсходовано');
+  assert.equal(automation.queue[0].status, 'completed');
+  assert.equal(automation.queue[1].status, 'completed');
+  assert.equal(automation.queue[2].status, 'completed');
+  assert.equal(automation.queue[3].status, 'error');
+  assert.equal(attempts.get('Реплика 1'), 2);
+  assert.equal(attempts.get('Реплика 2'), 2);
+  assert.equal(attempts.get('Реплика 3'), 2);
+  assert.equal(attempts.get('Реплика 4'), 1);
 });

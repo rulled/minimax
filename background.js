@@ -140,7 +140,7 @@ async function reconcileRegularSubmissionLedger(tabId) {
   if (unresolved.length === 0) return [];
   const response = await sendTabMessageWithTimeout(tabId, {
     action: 'queryLongTextHistory',
-    timeout: 7000,
+    timeout: 20000,
     tasks: unresolved.map((entry) => ({
       localId: entry.submissionId,
       text: entry.text,
@@ -149,7 +149,7 @@ async function reconcileRegularSubmissionLedger(tabId) {
       submittedAt: entry.submittedAt,
       excludedAudioIds: Array.isArray(entry.baselineAudioIds) ? entry.baselineAudioIds : []
     }))
-  }, 7000);
+  }, 20000);
   if (!response?.success) {
     throw new Error(response?.reason || 'regular_submission_history_reconciliation_failed');
   }
@@ -2662,9 +2662,14 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
                   expected = expected.replace(/\s+/g, ' ');
                   if (!expected) return true;
                   if (!actual) return false;
+                  var normActual = actual.replace(/^mp\s*\|\s*/i, '').replace(/^mp\s+/i, '');
+                  var normExpected = expected.replace(/^mp\s*\|\s*/i, '').replace(/^mp\s+/i, '');
                   return actual === expected
+                    || normActual === normExpected
                     || expected.indexOf(actual + ' -') === 0
-                    || actual.indexOf(expected + ' -') === 0;
+                    || actual.indexOf(expected + ' -') === 0
+                    || normExpected.indexOf(normActual + ' -') === 0
+                    || normActual.indexOf(normExpected + ' -') === 0;
                 });
               }
               candidates.sort(function(a, b) {

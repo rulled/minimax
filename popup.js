@@ -1827,109 +1827,188 @@ document.addEventListener('DOMContentLoaded', async () => {
     });
   }
 
-  async function handleVoiceCloneFileSelected(file, item, statusEl, inputEl, cloneButton) {
+  const voiceCloneQueue = [];
+  let isProcessingVoiceCloneQueue = false;
+
+  function updateVoiceCloneQueueUI() {
+    for (let i = 1; i < voiceCloneQueue.length; i++) {
+      const task = voiceCloneQueue[i];
+      if (task.statusEl) {
+        task.statusEl.className = 'voice-mapping-clone-status active';
+        task.statusEl.textContent = `⏳ В очереди (${i} перед вами)...`;
+      }
+    }
+    const remainingCount = voiceCloneQueue.length;
+    if (remainingCount > 0) {
+      const activeTask = voiceCloneQueue[0];
+      const speakerName = activeTask?.item?.speaker || 'голос';
+      renderSiteVoicesStatus(`Очередь клонирования: «${speakerName}» (осталось в очереди: ${remainingCount})`, '');
+    } else {
+      renderSiteVoicesStatus(cachedSiteVoices.length ? `Загружено голосов: ${cachedSiteVoices.length}` : '', cachedSiteVoices.length ? 'success' : '');
+    }
+  }
+
+  function enqueueVoiceClone(file, item, statusEl, inputEl, cloneButton) {
     cloneButton.disabled = true;
     statusEl.className = 'voice-mapping-clone-status active';
+
+    const task = {
+      file,
+      item,
+      statusEl,
+      inputEl,
+      cloneButton
+    };
+
+    voiceCloneQueue.push(task);
+
+    if (isProcessingVoiceCloneQueue) {
+      const pos = voiceCloneQueue.length - 1;
+      statusEl.textContent = `⏳ В очереди (${pos} перед вами)...`;
+      updateVoiceCloneQueueUI();
+    } else {
+      statusEl.textContent = '⏳ Подготовка к запуску...';
+      processVoiceCloneQueue();
+    }
+  }
+
+  async function processVoiceCloneQueue() {
+    if (isProcessingVoiceCloneQueue) return;
+    isProcessingVoiceCloneQueue = true;
+
     try {
-      const fileName = file.name || '';
-      const ext = fileName.toLowerCase().split('.').pop() || '';
-      const isVideo = ['mp4', 'mov', 'mkv', 'webm', 'avi', 'flv'].includes(ext);
+      while (voiceCloneQueue.length > 0) {
+        const currentTask = voiceCloneQueue[0];
+        updateVoiceCloneQueueUI();
 
-      let finalAudioBase64 = '';
-      let finalFileName = fileName;
-      let finalMimeType = file.type || 'audio/mpeg';
-
-      if (isVideo) {
-        statusEl.textContent = '⏳ Нарезка видео (30с через ffmpeg.wasm)...';
-        await ensureOffscreenDocument();
-        let res = null;
         try {
-          const dbKey = await storeBlobInIndexedDb(file);
+          await executeSingleVoiceClone(currentTask);
+        } catch (err) {
+          console.error('[VoiceCloneQueue] Task failed:', err);
+          if (currentTask.statusEl) {
+            currentTask.statusEl.textContent = `❌ Ошибка: ${err.message || String(err)}`;
+            currentTask.statusEl.className = 'voice-mapping-clone-status error';
+          }
+        } finally {
+          if (currentTask.cloneButton) {
+            currentTask.cloneButton.disabled = false;
+          }
+          voiceCloneQueue.shift();
+          updateVoiceCloneQueueUI();
+        }
+
+        // Пауза 1.5 с между запросами, чтобы база данных и квоты MiniMax успели обновиться
+        if (voiceCloneQueue.length > 0) {
+          await new Promise((r) => setTimeout(r, 1500));
+        }
+      }
+    } finally {
+      isProcessingVoiceCloneQueue = false;
+      updateVoiceCloneQueueUI();
+    }
+  }
+
+  async function executeSingleVoiceClone(task) {
+    const { file, item, statusEl, inputEl, cloneButton } = task;
+    statusEl.className = 'voice-mapping-clone-status active';
+
+    const fileName = file.name || '';
+    const ext = fileName.toLowerCase().split('.').pop() || '';
+    const isVideo = ['mp4', 'mov', 'mkv', 'webm', 'avi', 'flv'].includes(ext);
+
+    let finalAudioBase64 = '';
+    let finalFileName = fileName;
+    let finalMimeType = file.type || 'audio/mpeg';
+
+    if (isVideo) {
+      statusEl.textContent = '⏳ Нарезка видео (30с через ffmpeg.wasm)...';
+      await ensureOffscreenDocument();
+      let res = null;
+      try {
+        const dbKey = await storeBlobInIndexedDb(file);
+        res = await chrome.runtime.sendMessage({
+          target: 'offscreen',
+          action: 'extractAudioFromVideo',
+          dbKey: dbKey,
+          durationSec: 30
+        });
+      } catch (dbErr) {
+        if (file.size < 40 * 1024 * 1024) {
+          const videoBase64 = await fileToBase64(file);
           res = await chrome.runtime.sendMessage({
             target: 'offscreen',
             action: 'extractAudioFromVideo',
-            dbKey: dbKey,
+            videoBase64: videoBase64,
             durationSec: 30
           });
-        } catch (dbErr) {
-          // Fallback to base64 if small enough
-          if (file.size < 40 * 1024 * 1024) {
-            const videoBase64 = await fileToBase64(file);
-            res = await chrome.runtime.sendMessage({
-              target: 'offscreen',
-              action: 'extractAudioFromVideo',
-              videoBase64: videoBase64,
-              durationSec: 30
-            });
-          } else {
-            throw dbErr;
-          }
+        } else {
+          throw dbErr;
         }
-        if (!res || !res.ok) {
-          throw new Error(res?.reason || 'Не удалось нарезать видео через ffmpeg.wasm');
-        }
-        finalAudioBase64 = res.audioBase64;
-        finalFileName = 'trimmed_' + String(item.speaker || '').replace(/[^a-z0-9а-яё_-]+/gi, '_') + '.mp3';
-        finalMimeType = 'audio/mpeg';
-      } else {
-        const duration = await getAudioDuration(file);
-        if (duration > 0 && duration < 10) {
-          throw new Error('Длина аудио должна быть не менее 10 секунд (сейчас: ' + Math.round(duration) + 'с)');
-        }
-        statusEl.textContent = '⏳ Подготовка аудио...';
-        finalAudioBase64 = await fileToBase64(file);
-        finalMimeType = file.type || (ext === 'wav' ? 'audio/wav' : 'audio/mpeg');
-        finalFileName = fileName;
       }
-
-      const prefix = String(multiVoicePrefixInput?.value || 'mp').trim();
-      const voiceName = prefix ? `${prefix} | ${item.speaker}` : item.speaker;
-
-      statusEl.textContent = `⏳ Создание клона в MiniMax AI [${voiceName}]...`;
-
-      const tab = await getActiveMinimaxTab();
-      const cloneResponse = await chrome.tabs.sendMessage(tab.id, {
-        action: 'createVoiceClone',
-        options: {
-          audioBase64: finalAudioBase64,
-          fileName: finalFileName,
-          mimeType: finalMimeType,
-          voiceName: voiceName,
-          languageTag: mapLanguageCodeToTag(item.languageCode),
-          protectedVoiceNames: getProtectedVoiceNames(),
-          protectedVoiceIds: getProtectedVoiceIds(),
-          autoCleanupIfNeeded: true
-        }
-      });
-
-      if (!cloneResponse || !cloneResponse.success || !cloneResponse.voice) {
-        throw new Error(cloneResponse?.reason || 'Сервер MiniMax не вернул запись голоса');
+      if (!res || !res.ok) {
+        throw new Error(res?.reason || 'Не удалось нарезать видео через ffmpeg.wasm');
       }
-
-      const createdVoice = cloneResponse.voice;
-      cachedSiteVoices = [createdVoice, ...cachedSiteVoices.filter(v => v.voiceId !== createdVoice.voiceId)];
-      await chrome.storage.local.set({ cachedSiteVoices });
-
-      syncCachedVoicesToAllInputs(createdVoice);
-      applyVoiceMappingValue(item.speaker, createdVoice.voiceName, item.languageCode);
-      inputEl.value = createdVoice.voiceName;
-
-      const autoDeletedNote = cloneResponse.autoDeletedVoice
-        ? ` (освобожден слот: удален ${cloneResponse.autoDeletedVoice.voiceName})`
-        : '';
-      statusEl.textContent = `✅ Голос создан: ${createdVoice.voiceName}${autoDeletedNote}`;
-      statusEl.className = 'voice-mapping-clone-status success';
-
-      try {
-        await inspectVoiceMappingPlan(true);
-      } catch (_) {}
-    } catch (err) {
-      statusEl.textContent = `❌ Ошибка: ${err.message || String(err)}`;
-      statusEl.className = 'voice-mapping-clone-status error';
-    } finally {
-      cloneButton.disabled = false;
+      finalAudioBase64 = res.audioBase64;
+      finalFileName = 'trimmed_' + String(item.speaker || '').replace(/[^a-z0-9а-яё_-]+/gi, '_') + '.mp3';
+      finalMimeType = 'audio/mpeg';
+    } else {
+      const duration = await getAudioDuration(file);
+      if (duration > 0 && duration < 10) {
+        throw new Error('Длина аудио должна быть не менее 10 секунд (сейчас: ' + Math.round(duration) + 'с)');
+      }
+      statusEl.textContent = '⏳ Подготовка аудио...';
+      finalAudioBase64 = await fileToBase64(file);
+      finalMimeType = file.type || (ext === 'wav' ? 'audio/wav' : 'audio/mpeg');
+      finalFileName = fileName;
     }
+
+    const prefix = String(multiVoicePrefixInput?.value || 'mp').trim();
+    const voiceName = prefix ? `${prefix} | ${item.speaker}` : item.speaker;
+
+    statusEl.textContent = `⏳ Создание клона в MiniMax AI [${voiceName}]...`;
+
+    const tab = await getActiveMinimaxTab();
+    const cloneResponse = await chrome.tabs.sendMessage(tab.id, {
+      action: 'createVoiceClone',
+      options: {
+        audioBase64: finalAudioBase64,
+        fileName: finalFileName,
+        mimeType: finalMimeType,
+        voiceName: voiceName,
+        languageTag: mapLanguageCodeToTag(item.languageCode),
+        protectedVoiceNames: getProtectedVoiceNames(),
+        protectedVoiceIds: getProtectedVoiceIds(),
+        autoCleanupIfNeeded: true
+      }
+    });
+
+    if (!cloneResponse || !cloneResponse.success || !cloneResponse.voice) {
+      throw new Error(cloneResponse?.reason || 'Сервер MiniMax не вернул запись голоса');
+    }
+
+    const createdVoice = cloneResponse.voice;
+    cachedSiteVoices = [createdVoice, ...cachedSiteVoices.filter(v => v.voiceId !== createdVoice.voiceId)];
+    await chrome.storage.local.set({ cachedSiteVoices });
+
+    syncCachedVoicesToAllInputs(createdVoice);
+    applyVoiceMappingValue(item.speaker, createdVoice.voiceName, item.languageCode);
+    inputEl.value = createdVoice.voiceName;
+
+    const autoDeletedNote = cloneResponse.autoDeletedVoice
+      ? ` (освобожден слот: удален ${cloneResponse.autoDeletedVoice.voiceName})`
+      : '';
+    statusEl.textContent = `✅ Голос создан: ${createdVoice.voiceName}${autoDeletedNote}`;
+    statusEl.className = 'voice-mapping-clone-status success';
+
+    try {
+      await inspectVoiceMappingPlan(true);
+    } catch (_) {}
   }
+
+  const handleVoiceCloneFileSelected = enqueueVoiceClone;
+  window.enqueueVoiceClone = enqueueVoiceClone;
+  window.handleVoiceCloneFileSelected = handleVoiceCloneFileSelected;
+  window.voiceCloneQueue = voiceCloneQueue;
   function syncCachedVoicesToAllInputs(newVoice) {
     const datalists = document.querySelectorAll('datalist[id^="siteVoiceOptions-"]');
     datalists.forEach(dl => {

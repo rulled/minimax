@@ -444,6 +444,8 @@ var VoiceoverAutomation = class VoiceoverAutomation {
         this.longTextCancellationRequested = false;
         this.longTextInFlight = false;
         this.startDelayMs = 0;
+        this.maxPaidRetriesPerQueue = 3;
+        this.paidRetriesUsed = 0;
         
         this.selectors = {
             textarea: '[data-slate-editor="true"]',
@@ -608,7 +610,11 @@ var VoiceoverAutomation = class VoiceoverAutomation {
         return this.callBridge('listMyVoices');
     }
     async createVoiceClone(options) {
-        return this.callBridgeTimed(60000, 'createVoiceClone', options);
+        if (!this._voiceCloneChain) this._voiceCloneChain = Promise.resolve();
+        const run = () => this.callBridgeTimed(60000, 'createVoiceClone', options);
+        const resultPromise = this._voiceCloneChain.then(run, run);
+        this._voiceCloneChain = resultPromise.catch(() => {});
+        return resultPromise;
     }
 
 
@@ -874,6 +880,7 @@ var VoiceoverAutomation = class VoiceoverAutomation {
         this.queue = entries.map(e => ({ ...e, status: 'pending', attempt: 0 }));
         this.currentIndex = 0;
         this.skippedEntries = []; 
+        this.paidRetriesUsed = 0;
         this.notifyProgress();
         this.log('Queue set:', this.queue.length);
     }
@@ -1347,16 +1354,103 @@ var VoiceoverAutomation = class VoiceoverAutomation {
                     await this.sleep(2000);
                     continue;
                 }
+                if (entry.paidSubmissionStarted && !entry.submissionRejected && this.isRunning) {
+                    if (!entry._historyChecked && typeof this.reconcileDirectAudioWithHistory === 'function') {
+                        entry._historyChecked = true;
+                        try {
+                            const historyRecord = await this.reconcileDirectAudioWithHistory(entry, entry.submittedAt);
+                            if (historyRecord && historyRecord.audioUrl) {
+                                this.log(`Direct audio recovered from History in catch (${historyRecord.audioId})`);
+                                const fileNameBase = entry.originalTag || entry.speaker || 'dictor';
+                                const downloadRes = await chrome.runtime.sendMessage({
+                                    action: "downloadFile",
+                                    url: historyRecord.audioUrl,
+                                    forceSpeaker: fileNameBase,
+                                    scriptName: entry.scriptName || null,
+                                    forceIndex: entry.downloadIndex || entry.speakerIndex || null,
+                                    downloadLayout: entry.downloadLayout || null,
+                                    sourceFileName: entry.sourceFileName || null,
+                                    sourceFileBaseName: entry.sourceFileBaseName || null,
+                                    submissionId: entry.submissionId
+                                });
+                                if (downloadRes?.success) {
+                                    entry.status = 'completed';
+                                    entry.paidSubmissionStarted = false;
+                                    delete entry.error;
+                                    delete entry._historyChecked;
+                                    DiagLog.info('entry', 'Реплика готова (восстановлена из History)', {
+                                        workerId: this.workerId,
+                                        speaker: entry.speaker,
+                                        voiceId: entry.voiceId,
+                                        charCount: String(entry.text || '').length
+                                    });
+                                    this.notifyProgress();
+                                    this.currentIndex++;
+                                    await this.sleep(1000);
+                                    continue;
+                                }
+                            }
+                        } catch (hErr) {
+                            this.log(`History check in catch error: ${hErr.message}`);
+                        }
+                    }
+
+                    const maxPaidRetries = Number(this.maxPaidRetriesPerQueue || 3);
+                    const currentPaidRetries = Number(this.paidRetriesUsed || 0);
+                    if (currentPaidRetries < maxPaidRetries) {
+                        this.paidRetriesUsed = currentPaidRetries + 1;
+                        const retryNum = this.paidRetriesUsed;
+
+                        this.log(`Paid retry ${retryNum}/${maxPaidRetries} for entry #${this.currentIndex + 1} (${entry.speaker}): ${error.message}`);
+                        DiagLog.warn('entry', 'Повтор платной генерации после сбоя или таймаута', {
+                            workerId: this.workerId,
+                            speaker: entry.speaker,
+                            voiceId: entry.voiceId,
+                            paidRetryAttempt: retryNum,
+                            maxPaidRetriesPerQueue: maxPaidRetries,
+                            charCount: String(entry.text || '').length,
+                            error: error.message
+                        });
+
+                        if (entry.submissionId) {
+                            try {
+                                await chrome.runtime.sendMessage({
+                                    action: 'completeRegularSubmission',
+                                    submissionId: entry.submissionId
+                                });
+                            } catch (ledgerErr) {}
+                        }
+                        if (this.runId) {
+                            try {
+                                await chrome.runtime.sendMessage({
+                                    action: 'releasePaidSubmission',
+                                    runId: this.runId,
+                                    workerId: this.workerId,
+                                    parallelKey: entry._parallelKey
+                                });
+                            } catch (parallelErr) {}
+                        }
+
+                        entry.paidSubmissionStarted = false;
+                        entry.submissionRejected = false;
+                        entry.status = 'pending';
+                        delete entry.error;
+                        delete entry._historyChecked;
+                        delete entry.submissionId;
+                        delete entry.submittedAt;
+
+                        this.notifyProgress();
+                        await this.sleep(2000);
+                        continue;
+                    }
+                }
+
                 entry.status = 'error';
                 entry.error = entry.paidSubmissionStarted
-                    ? `Generation may have been accepted; not retried: ${error.message}`
+                    ? `Generation may have been accepted; not retried (paid retries exhausted ${this.paidRetriesUsed || 0}/${this.maxPaidRetriesPerQueue || 3}): ${error.message}`
                     : error.message;
                 this.notifyProgress();
                 this.currentIndex++;
-                // Фатально останавливаемся только на реально неоднозначной оплате
-                // («возможно, списалось» — нужна сверка с History). Любая другая
-                // ошибка (отказ, лимит, DOM) не должна убивать остаток очереди:
-                // 25.09 одна такая ошибка стоила 28 блоков.
                 if (entry.paidSubmissionStarted && !entry.submissionRejected) {
                     throw new Error(entry.error);
                 }
@@ -1608,6 +1702,7 @@ var VoiceoverAutomation = class VoiceoverAutomation {
                 // Сверка с History перед объявлением фатальной ошибки:
                 // Сервер MiniMax мог успешно завершить генерацию вопреки таймауту сокета/моста.
                 let historyRecord = null;
+                entry._historyChecked = true;
                 try {
                     historyRecord = await this.reconcileDirectAudioWithHistory(entry, submittedAt);
                 } catch (historyErr) {
@@ -1633,6 +1728,7 @@ var VoiceoverAutomation = class VoiceoverAutomation {
                     }
                     entry.status = 'ready';
                     entry.paidSubmissionStarted = false;
+                    delete entry._historyChecked;
                     this.notifyProgress();
                     this.log(`Processed via History recovery: Speaker=${entry.speaker} [OK]`);
                     return;

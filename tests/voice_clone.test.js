@@ -143,3 +143,65 @@ test('mapLanguageCodeToTag: корректно преобразует коды �
   assert.equal(mapLanguageCodeToTag(''), 'English');
   assert.equal(mapLanguageCodeToTag('unknown'), 'English');
 });
+
+test('createVoiceClone: строго сериализует параллельные вызовы через цепочку Promise (очередь)', async () => {
+  const { automation, bridgeCalls } = loadAutomationWithMocks();
+
+  let activeCalls = 0;
+  let maxConcurrent = 0;
+  const executionOrder = [];
+
+  automation.callBridgeTimed = async (timeoutMs, action, ...args) => {
+    activeCalls++;
+    if (activeCalls > maxConcurrent) maxConcurrent = activeCalls;
+    const voiceName = args[0]?.voiceName;
+    executionOrder.push(`start:${voiceName}`);
+    await new Promise(r => setTimeout(r, 20));
+    executionOrder.push(`end:${voiceName}`);
+    activeCalls--;
+    return {
+      ok: true,
+      voice: { voiceId: `id-${voiceName}`, voiceName, voiceStatus: 2 }
+    };
+  };
+
+  // Запускаем 3 клона одновременно
+  const [res1, res2, res3] = await Promise.all([
+    automation.createVoiceClone({ voiceName: 'Doctor' }),
+    automation.createVoiceClone({ voiceName: 'Dictor' }),
+    automation.createVoiceClone({ voiceName: 'Review' })
+  ]);
+
+  assert.equal(maxConcurrent, 1, 'Параллельные вызовы должны обрабатываться строго по одному');
+  assert.deepEqual(executionOrder, [
+    'start:Doctor', 'end:Doctor',
+    'start:Dictor', 'end:Dictor',
+    'start:Review', 'end:Review'
+  ]);
+  assert.equal(res1.voice.voiceName, 'Doctor');
+  assert.equal(res2.voice.voiceName, 'Dictor');
+  assert.equal(res3.voice.voiceName, 'Review');
+});
+
+test('createVoiceClone: ошибка одной задачи в очереди не ломает выполнение следующей задачи', async () => {
+  const { automation } = loadAutomationWithMocks();
+
+  automation.callBridgeTimed = async (timeoutMs, action, ...args) => {
+    const voiceName = args[0]?.voiceName;
+    if (voiceName === 'BrokenVoice') {
+      throw new Error('MiniMax 400 Bad Request');
+    }
+    return {
+      ok: true,
+      voice: { voiceId: `id-${voiceName}`, voiceName, voiceStatus: 2 }
+    };
+  };
+
+  const p1 = automation.createVoiceClone({ voiceName: 'BrokenVoice' });
+  const p2 = automation.createVoiceClone({ voiceName: 'HealthyVoice' });
+
+  await assert.rejects(async () => await p1, /MiniMax 400 Bad Request/);
+  const res2 = await p2;
+  assert.equal(res2.ok, true);
+  assert.equal(res2.voice.voiceName, 'HealthyVoice');
+});
