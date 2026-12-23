@@ -2230,6 +2230,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
               languageTag: options.languageTag,
               hasAudioBase64: !!options.audioBase64
             });
+            try {
             var webpackRequire = null;
             window.webpackChunk_N_E = window.webpackChunk_N_E || [];
             window.webpackChunk_N_E.push([['minimax-create-clone-' + Date.now()], {}, function(require) {
@@ -2407,7 +2408,19 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
               preview_text: options.previewText || 'Hello, I am delighted to assist you with our voice services.'
             };
 
-            var cloneRes = await cloneV2(clonePayload);
+            var cloneRes = null;
+            try {
+              cloneRes = await cloneV2(clonePayload);
+            } catch (cloneErr) {
+              // 2600018 приходит и на заведомо невалидные запросы, т.е. лимитер
+              // считает сами обращения к clone_v2. Повторы только продлевают блок.
+              return {
+                ok: false,
+                reason: 'clone_v2_failed: '
+                  + (cloneErr && cloneErr.code ? '[' + cloneErr.code + '] ' : '')
+                  + (cloneErr && cloneErr.message ? cloneErr.message : 'unknown')
+              };
+            }
             var interimVoice = cloneRes?.voice_info || cloneRes?.data?.voice_info;
             if (!interimVoice) {
               return { ok: false, reason: 'clone_v2_failed: ' + (cloneRes?.message || 'no voice_info') };
@@ -2483,6 +2496,13 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
             };
             safeLog('info', 'Голос успешно создан и готов к использованию', cloneOutcome.voice);
             return cloneOutcome;
+            } catch (error) {
+              var cloneExceptionReason = 'voice_clone_exception: '
+                + (error && error.code ? '[' + error.code + '] ' : '')
+                + (error && error.message ? error.message : String(error));
+              safeLog('error', 'Клонирование голоса упало', { reason: cloneExceptionReason });
+              return { ok: false, reason: cloneExceptionReason };
+            }
           },
 
           ensureLongTextHistoryCapture: function() {
@@ -3905,7 +3925,11 @@ async function submitLongTextEntries(entries, tabId) {
                 voiceId: item.voiceId,
                 voiceName: item.selectedVoiceName,
                 submittedAt: item.submittedAt,
-                excludedAudioIds: [...(longTextState.baselineAudioIds || []), ...claimedAudioIds]
+                // Baseline ids are deliberately NOT excluded: MiniMax dedupes a
+                // re-submitted text and reuses its audio_id while refreshing
+                // update_time. Excluding that id left the task unmatched
+                // forever. Text + voice + submittedAt (with skew) is the guard.
+                excludedAudioIds: claimedAudioIds
               }))
             }, 30000);
             if (historyResponse?.success) {
@@ -3923,29 +3947,30 @@ async function submitLongTextEntries(entries, tabId) {
           || (task.submissionPhase == null && task.submissionStartedAt);
         task.status = wasDispatched ? 'awaiting_match' : 'error';
         task.error = error.message;
-        reconciliationRequired = wasDispatched;
+        if (wasDispatched) reconciliationRequired = true;
         if (task.submissionPhase === 'rejected') terminalFailure = task.error;
         DiagLog.error('longText', 'Long Text submit failed', { localId: task.localId, phase: task.submissionPhase, error: task.error });
       }
 
       await saveLongTextState();
       broadcastLongTextProgress();
-      if (longTextStopRequested && !reconciliationRequired && !terminalFailure) {
+      if (longTextStopRequested && !terminalFailure) {
         terminalFailure = 'Long Text submission stopped before the next task';
       }
-      if (reconciliationRequired || terminalFailure) {
+      if (terminalFailure) {
         for (const queuedTask of tasks.filter((item) => item.status === 'queued')) {
           queuedTask.status = 'error';
-          queuedTask.error = reconciliationRequired
-            ? 'Not submitted because an earlier Long Text task requires reconciliation'
-            : longTextStopRequested
-              ? 'Not submitted because Stop was requested'
-              : 'Not submitted because an earlier Long Text task was rejected';
+          queuedTask.error = longTextStopRequested
+            ? 'Not submitted because Stop was requested'
+            : 'Not submitted because an earlier Long Text task was rejected';
         }
         await saveLongTextState();
         broadcastLongTextProgress();
         break;
       }
+      // An unresolved submission (awaiting_match) does not block the rest of
+      // the batch: the remaining tasks carry distinct texts, so continuing
+      // cannot double-pay for the ambiguous one. It stays in History polling.
     }
   } finally {
     longTextState.isSubmitting = false;
@@ -3963,16 +3988,20 @@ async function submitLongTextEntries(entries, tabId) {
   if (restoreError) {
     throw new Error(`Long Text submitted, but regular mode was not restored: ${restoreError.message}`);
   }
-  if (reconciliationRequired) {
-    throw new Error('Long Text may have been accepted; History reconciliation is required before continuing');
-  }
-  if (terminalFailure) {
-    throw new Error(terminalFailure);
+  if (reconciliationRequired || terminalFailure) {
+    DiagLog.warn('longText', 'Long Text batch finished with unresolved tasks', {
+      reconciliationRequired,
+      terminalFailure,
+      awaiting: tasks.filter((task) => ['awaiting_match', 'pending'].includes(task.status)).length,
+      failed: tasks.filter((task) => task.status === 'error').length
+    });
   }
 
   return {
     submitted: tasks.filter((task) => task.status !== 'error').length,
-    failed: tasks.filter((task) => task.status === 'error').length
+    failed: tasks.filter((task) => task.status === 'error').length,
+    reconciliationRequired,
+    terminalFailure
   };
 }
 
@@ -4104,7 +4133,9 @@ async function pollLongTextTasks() {
         voiceId: task.voiceId,
         voiceName: task.selectedVoiceName,
         submittedAt: task.submittedAt,
-        excludedAudioIds: [...(longTextState.baselineAudioIds || []), ...claimedAudioIds]
+        // See submitLongTextEntries: a deduped MiniMax record reuses an id
+        // present in the baseline, so only ids claimed by this batch are excluded.
+        excludedAudioIds: claimedAudioIds
       }))
     }, 30000);
     if (!response?.success) {

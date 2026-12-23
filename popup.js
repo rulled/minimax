@@ -1885,9 +1885,25 @@ document.addEventListener('DOMContentLoaded', async () => {
           await executeSingleVoiceClone(currentTask);
         } catch (err) {
           console.error('[VoiceCloneQueue] Task failed:', err);
+          const failureMessage = err?.message || String(err);
+          const miniMaxRateLimited = /2600018|too frequent/i.test(failureMessage);
           if (currentTask.statusEl) {
-            currentTask.statusEl.textContent = `❌ Ошибка: ${err.message || String(err)}`;
+            currentTask.statusEl.textContent = miniMaxRateLimited
+              ? '❌ MiniMax ограничил создание клонов (2600018). Очередь остановлена, повторите позже.'
+              : `❌ Ошибка: ${failureMessage}`;
             currentTask.statusEl.className = 'voice-mapping-clone-status error';
+          }
+          if (miniMaxRateLimited) {
+            for (const pending of voiceCloneQueue.slice(1)) {
+              if (pending.cloneButton) pending.cloneButton.disabled = false;
+              if (pending.statusEl) {
+                pending.statusEl.textContent = '⏸ Пропущено: лимит MiniMax на создание клонов';
+                pending.statusEl.className = 'voice-mapping-clone-status error';
+              }
+            }
+            // Оставляем только текущую задачу, чтобы finally ниже опустошил очередь.
+            voiceCloneQueue.length = 1;
+            updateVoiceCloneQueueUI();
           }
         } finally {
           if (currentTask.cloneButton) {
