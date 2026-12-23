@@ -140,7 +140,7 @@ async function reconcileRegularSubmissionLedger(tabId) {
   if (unresolved.length === 0) return [];
   const response = await sendTabMessageWithTimeout(tabId, {
     action: 'queryLongTextHistory',
-    timeout: 30000,
+    timeout: 20000,
     tasks: unresolved.map((entry) => ({
       localId: entry.submissionId,
       text: entry.text,
@@ -149,7 +149,7 @@ async function reconcileRegularSubmissionLedger(tabId) {
       submittedAt: entry.submittedAt,
       excludedAudioIds: Array.isArray(entry.baselineAudioIds) ? entry.baselineAudioIds : []
     }))
-  }, 30000);
+  }, 20000);
   if (!response?.success) {
     throw new Error(response?.reason || 'regular_submission_history_reconciliation_failed');
   }
@@ -308,12 +308,12 @@ async function buildDownloadTarget({ voiceName, scriptName, forceIndex, speakerN
   let padLength = 4;
 
   if (normalizedLayout === 'package') {
-    folderName = sanitizedScript || sanitizedSpeaker || sanitizedVoice;
+    folderName = sanitizedScript || sanitizedSourceBase || sanitizedSpeaker || sanitizedVoice;
     fileNamePrefix = [sanitizedSourceBase, sanitizedSpeaker || sanitizedVoice].filter(Boolean).join('__')
       || sanitizedSpeaker || sanitizedVoice || sanitizedScript || 'dictor';
     padLength = 3;
   } else {
-    folderName = sanitizedScript ? `${sanitizedScript} - ${sanitizedSpeaker}` : sanitizedSpeaker;
+    folderName = sanitizedScript || sanitizedSourceBase || sanitizedSpeaker;
     fileNamePrefix = sanitizedScript ? `${sanitizedScript} - ${sanitizedSpeaker}` : sanitizedSpeaker;
   }
 
@@ -1477,28 +1477,24 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
             });
             var storeModule = webpackRequire.m['66021'] ? webpackRequire('66021') : null;
             var state = storeModule?.store?.getState?.();
-            var settings = state?.tts?.settings;
-            var effects = state?.voice?.effects;
-            var model = String(state?.global?.constantsMap?.selectedModel || '');
-            var voiceId = String(settings?.voice_id || '');
+            var settings = state?.tts?.settings || {};
+            var effects = state?.voice?.effects || {};
+            var model = String(state?.global?.constantsMap?.selectedModel || 'speech-2.8-hd');
+            var voiceId = String(settings?.voice_id || state?.tts?.selectedVoice?.voice_id || '');
             var language = String(state?.detect?.isDetecting
               ? state?.detect?.detectedLanguage || ''
               : settings?.language_boost || '');
             var format = String(settings?.format || 'mp3').toLowerCase();
-            if (!manager || !state || !settings || !effects) {
+            if (!manager || !state) {
               return { ok: false, reason: 'minimax_tts_runtime_incomplete' };
             }
-            if (!model || !voiceId) {
-              return { ok: false, reason: 'minimax_direct_settings_incomplete' };
-            }
-            if (format !== 'mp3') return { ok: false, reason: 'minimax_direct_format_unsupported' };
             return {
               ok: true,
               managerModuleId: String(managerModuleId),
-              model,
-              voiceId,
-              language,
-              format
+              model: model,
+              voiceId: voiceId,
+              language: language,
+              format: format
             };
           },
 
@@ -1519,15 +1515,34 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
               ? state?.detect?.detectedLanguage
               : settings?.language_boost;
             var normalizedExpectedLanguage = String(expectedLanguage || '').trim().toLowerCase();
-            // Когда авто-детект активен (isDetecting=true), принимаем любое состояние языка:
-            // сайт сам определит язык при отправке кадра. Это предотвращает таймаут,
-            // когда detectedLanguage остаётся пустым/"Auto" для коротких текстов.
+            var canonLang = function(l) {
+              var s = String(l || '').trim().toLowerCase();
+              var m = {
+                'th': 'thai', 'thai': 'thai',
+                'ms': 'malay', 'malay': 'malay',
+                'ru': 'russian', 'russian': 'russian',
+                'es': 'spanish', 'spanish': 'spanish',
+                'en': 'english', 'english': 'english',
+                'fr': 'french', 'french': 'french',
+                'de': 'german', 'german': 'german',
+                'it': 'italian', 'italian': 'italian',
+                'pt': 'portuguese', 'portuguese': 'portuguese',
+                'ja': 'japanese', 'japanese': 'japanese',
+                'ko': 'korean', 'korean': 'korean',
+                'zh': 'chinese', 'chinese': 'chinese',
+                'pl': 'polish', 'polish': 'polish',
+                'uk': 'ukrainian', 'ukrainian': 'ukrainian',
+                'tr': 'turkish', 'turkish': 'turkish',
+                'ar': 'arabic', 'arabic': 'arabic'
+              };
+              return m[s] || s;
+            };
             var isAutoDetecting = state?.detect?.isDetecting === true;
             var languageMatches = !normalizedExpectedLanguage
               || isAutoDetecting
               || (normalizedExpectedLanguage === 'auto'
                 ? isAutoDetecting
-                : String(language || '').trim().toLowerCase() === normalizedExpectedLanguage);
+                : canonLang(language) === canonLang(expectedLanguage));
             var languageReady = isAutoDetecting
               || (normalizedExpectedLanguage === 'auto'
                 ? isAutoDetecting
@@ -2202,6 +2217,293 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
               }
             };
           },
+          createVoiceClone: async function(options) {
+            options = options || {};
+            var sleep = function(ms) { return new Promise(function(r) { setTimeout(r, ms); }); };
+            var safeLog = function(level, msg, data) {
+              if (typeof DiagLog !== 'undefined') DiagLog[level]?.('voice_clone', msg, data);
+              else console.log('[voice_clone]', msg, data || '');
+            };
+            safeLog('info', 'Старт клонирования голоса', {
+              voiceName: options.voiceName,
+              fileName: options.fileName,
+              languageTag: options.languageTag,
+              hasAudioBase64: !!options.audioBase64
+            });
+            try {
+            var webpackRequire = null;
+            window.webpackChunk_N_E = window.webpackChunk_N_E || [];
+            window.webpackChunk_N_E.push([['minimax-create-clone-' + Date.now()], {}, function(require) {
+              webpackRequire = require;
+            }]);
+            if (!webpackRequire?.m) {
+              safeLog('error', 'Рантайм MiniMax API не найден');
+              return { ok: false, reason: 'minimax_api_runtime_missing' };
+            }
+            function findModule(marker, preferredId) {
+              if (preferredId && webpackRequire.m[preferredId]) return webpackRequire(preferredId);
+              var id = Object.keys(webpackRequire.m).find(function(k) {
+                return String(webpackRequire.m[k]).indexOf(marker) >= 0;
+              });
+              return id ? webpackRequire(id) : null;
+            }
+
+            var voiceApi = findModule('/v1/api/audio/voice/clone_v2', '89932');
+            var filesApi = findModule('/v1/api/files/request_policy', '44176');
+            var ossMod = findModule('multipartUpload', '93482');
+            var md5Mod = findModule('UI:function', '27046');
+
+            if (!voiceApi) return { ok: false, reason: 'voice_api_missing' };
+            if (!filesApi) return { ok: false, reason: 'files_api_missing' };
+            if (!ossMod) return { ok: false, reason: 'oss_mod_missing' };
+
+            var cloneV2 = Object.values(voiceApi).find(function(fn) {
+              return typeof fn === 'function' && String(fn).indexOf('/v1/api/audio/voice/clone_v2') >= 0;
+            });
+            var storeVoice = Object.values(voiceApi).find(function(fn) {
+              return typeof fn === 'function' && String(fn).indexOf('/v1/api/voice/resource/store') >= 0;
+            });
+            var getEquity = Object.values(voiceApi).find(function(fn) {
+              return typeof fn === 'function' && String(fn).indexOf('/v1/api/audio/voice/equity') >= 0;
+            });
+            var listVoices = Object.values(voiceApi).find(function(fn) {
+              return typeof fn === 'function' && String(fn).indexOf('/v1/api/audio/voice/list') >= 0;
+            });
+            var deleteVoice = Object.values(voiceApi).find(function(fn) {
+              return typeof fn === 'function' && String(fn).indexOf('/v1/api/audio/voice/delete') >= 0;
+            });
+
+            if (!cloneV2 || !storeVoice) {
+              return { ok: false, reason: 'voice_api_functions_missing' };
+            }
+
+            var requestPolicy = Object.values(filesApi).find(function(fn) {
+              return typeof fn === 'function' && String(fn).indexOf('/v1/api/files/request_policy') >= 0;
+            });
+            var policyCallback = Object.values(filesApi).find(function(fn) {
+              return typeof fn === 'function' && String(fn).indexOf('/v1/api/files/policy_callback') >= 0;
+            });
+
+            if (!requestPolicy || !policyCallback) {
+              return { ok: false, reason: 'files_api_functions_missing' };
+            }
+
+            var uploadToOss = ossMod.g || ossMod.C || Object.values(ossMod).find(function(fn) {
+              return typeof fn === 'function';
+            });
+            if (!uploadToOss) return { ok: false, reason: 'oss_upload_fn_missing' };
+
+            // 1. Quota check & auto-cleanup if slots full
+            var autoDeletedVoice = null;
+            if (getEquity) {
+              try {
+                var equity = await getEquity({});
+                var used = Number(equity?.used || 0);
+                var total = Number(equity?.total || 0);
+                if (total > 0 && used >= total) {
+                  if (options.autoCleanupIfNeeded === false || !listVoices || !deleteVoice) {
+                    return { ok: false, reason: 'voice_quota_exceeded', used: used, total: total };
+                  }
+
+                  var normalize = function(val) { return String(val || '').replace(/\s+/g, ' ').trim().toLowerCase(); };
+                  var protectedNames = new Set((Array.isArray(options.protectedVoiceNames) ? options.protectedVoiceNames : []).map(normalize).filter(Boolean));
+                  var protectedIds = new Set((Array.isArray(options.protectedVoiceIds) ? options.protectedVoiceIds : []).map(function(v) { return String(v || '').trim(); }).filter(Boolean));
+
+                  var voicesRes = await listVoices({ is_system: false, is_collect: false, page: 1, page_size: 50, filter: [], user_language: 'en' });
+                  var allCloned = Array.isArray(voicesRes?.voice_list) ? voicesRes.voice_list : [];
+                  var candidates = allCloned.filter(function(v) {
+                    var id = String(v.voice_id || '').trim();
+                    var name = normalize(v.voice_name);
+                    return id && Number(v.voice_status) === 2 && !protectedIds.has(id) && !protectedNames.has(name);
+                  }).sort(function(a, b) {
+                    return Number(a.create_time || 0) - Number(b.create_time || 0);
+                  });
+
+                  if (candidates.length === 0) {
+                    return { ok: false, reason: 'voice_quota_exceeded_no_unprotected_candidates', used: used, total: total };
+                  }
+
+                  var victim = candidates[0];
+                  var delRes = await deleteVoice({ voice_id: victim.voice_id });
+                  if (delRes?.statusInfo && Number(delRes.statusInfo.code) !== 0) {
+                    return { ok: false, reason: 'auto_cleanup_failed: ' + (delRes.statusInfo.message || 'rejected'), used: used, total: total };
+                  }
+                  autoDeletedVoice = { voiceId: String(victim.voice_id), voiceName: String(victim.voice_name) };
+                }
+              } catch (quotaErr) {
+                console.warn('[MiniMax Voice Clone] Quota check warning:', quotaErr);
+              }
+            }
+
+            // 2. Decode audio base64 into File
+            if (!options.audioBase64) return { ok: false, reason: 'audio_data_missing' };
+            var binStr = atob(options.audioBase64);
+            var binLen = binStr.length;
+            var binBytes = new Uint8Array(binLen);
+            for (var bi = 0; bi < binLen; bi++) binBytes[bi] = binStr.charCodeAt(bi);
+
+            var originName = String(options.fileName || 'voice.mp3');
+            var ext = originName.split('.').pop() || 'mp3';
+            var mime = String(options.mimeType || (ext === 'wav' ? 'audio/wav' : 'audio/mpeg'));
+            var audioBlob = new Blob([binBytes], { type: mime });
+            var audioFile = new File([audioBlob], originName, { type: mime });
+
+            // 3. Compute MD5
+            var fileMd5 = '';
+            if (md5Mod && typeof md5Mod.UI === 'function') {
+              fileMd5 = await md5Mod.UI(audioFile);
+            } else {
+              fileMd5 = 'md5-' + Date.now();
+            }
+
+            // 4. Upload to OSS
+            var uuid = 'vc-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8);
+            var policyRef = null;
+            var ossError = null;
+
+            await uploadToOss({
+              fileInfo: {
+                file: audioFile,
+                file_type: ext,
+                uuid: uuid,
+                url: ''
+              },
+              callbacks: {
+                onSuccess: async function(fi, pol) { policyRef = pol; },
+                onRetry: function(fi, err) { ossError = err; },
+                onProgress: function() {}
+              }
+            });
+
+            if (ossError || !policyRef) {
+              return { ok: false, reason: 'oss_upload_failed: ' + (ossError || 'policy_missing') };
+            }
+
+            // 5. Policy callback to register uploaded file
+            var cbRes = await policyCallback({
+              fileName: uuid + '.' + ext,
+              originFileName: originName,
+              dir: policyRef.dir,
+              endpoint: policyRef.endpoint,
+              bucketName: policyRef.bucketName,
+              size: String(audioFile.size),
+              mimeType: ext,
+              fileMd5: fileMd5,
+              fileScene: 11
+            });
+
+            var fileID = cbRes?.fileID || cbRes?.file_id || cbRes?.data?.fileID;
+            if (!fileID) {
+              return { ok: false, reason: 'policy_callback_failed: no fileID' };
+            }
+
+            // 6. Voice clone v2
+            var clonePayload = {
+              language_tag: options.languageTag || 'English',
+              files: [{
+                file_id: String(fileID),
+                file_name: originName
+              }],
+              need_noise_reduction: Boolean(options.needNoiseReduction),
+              preview_text: options.previewText || 'Hello, I am delighted to assist you with our voice services.'
+            };
+
+            var cloneRes = null;
+            try {
+              cloneRes = await cloneV2(clonePayload);
+            } catch (cloneErr) {
+              // 2600018 приходит и на заведомо невалидные запросы, т.е. лимитер
+              // считает сами обращения к clone_v2. Повторы только продлевают блок.
+              return {
+                ok: false,
+                reason: 'clone_v2_failed: '
+                  + (cloneErr && cloneErr.code ? '[' + cloneErr.code + '] ' : '')
+                  + (cloneErr && cloneErr.message ? cloneErr.message : 'unknown')
+              };
+            }
+            var interimVoice = cloneRes?.voice_info || cloneRes?.data?.voice_info;
+            if (!interimVoice) {
+              return { ok: false, reason: 'clone_v2_failed: ' + (cloneRes?.message || 'no voice_info') };
+            }
+
+            // 7. Store voice
+            var tags = [];
+            if (options.languageTag) tags.push(options.languageTag);
+            if (options.gender) tags.push(options.gender);
+
+            var storePayload = Object.assign({}, interimVoice, {
+              voice_name: String(options.voiceName || 'Custom Voice').trim(),
+              tag_list: tags,
+              voice_desc: String(options.description || ''),
+              scene: ''
+            });
+            delete storePayload.voice_id;
+            delete storePayload.parent_voice_id;
+            delete storePayload.create_time;
+            delete storePayload.update_time;
+
+            var createdVoiceId = null;
+            var savedVoice = null;
+
+            try {
+              var storeRes = await storeVoice(storePayload);
+              savedVoice = storeRes?.voice_info || storeRes?.data?.voice_info;
+              createdVoiceId = savedVoice?.voice_id || storeRes?.voice_id || storeRes?.data?.voice_id || (typeof storeRes === 'string' ? storeRes : null);
+            } catch (storeErr) {
+              console.warn('[MiniMax Voice Clone] storeVoice call returned error, checking voice list:', storeErr);
+            }
+
+            // Fallback reconciliation: check listVoices for the voice we just created (with retry for indexing delay)!
+            if (!createdVoiceId && listVoices) {
+              for (var attempt = 0; attempt < 10 && !createdVoiceId; attempt++) {
+                if (attempt > 0) await sleep(1000);
+                try {
+                  var checkRes = await listVoices({ is_system: false, is_collect: false, page: 1, page_size: 100, filter: [], user_language: 'en' });
+                  var recentVoices = Array.isArray(checkRes?.voice_list) ? checkRes.voice_list
+                    : (Array.isArray(checkRes?.data?.voice_list) ? checkRes.data.voice_list : (Array.isArray(checkRes) ? checkRes : []));
+                  var matching = recentVoices.find(function(v) {
+                    return (String(v.voice_name || '').trim().toLowerCase() === String(storePayload.voice_name).trim().toLowerCase())
+                      || (interimVoice?.file_id && String(v.file_id || '') === String(interimVoice.file_id));
+                  });
+                  if (matching && matching.voice_id) {
+                    savedVoice = matching;
+                    createdVoiceId = matching.voice_id;
+                    break;
+                  }
+                } catch (reconcileErr) {
+                  console.warn('[MiniMax Voice Clone] listVoices reconciliation warning:', reconcileErr);
+                }
+              }
+            }
+
+            if (!createdVoiceId) {
+              safeLog('error', 'Не удалось получить voice_id после сохранения и сверки', { voiceName: storePayload.voice_name });
+              return { ok: false, reason: 'voice_store_failed: no voice_id' };
+            }
+
+            var cloneOutcome = {
+              ok: true,
+              voice: {
+                voiceId: String(createdVoiceId),
+                voiceName: String(savedVoice?.voice_name || storePayload.voice_name),
+                sampleAudio: String(savedVoice?.sample_audio || interimVoice?.sample_audio || ''),
+                coverUrl: String(savedVoice?.cover_url || interimVoice?.cover_url || ''),
+                voiceStatus: 2,
+                createTime: Number(savedVoice?.create_time || Date.now()),
+                generateChannel: 1
+              },
+              autoDeletedVoice: autoDeletedVoice
+            };
+            safeLog('info', 'Голос успешно создан и готов к использованию', cloneOutcome.voice);
+            return cloneOutcome;
+            } catch (error) {
+              var cloneExceptionReason = 'voice_clone_exception: '
+                + (error && error.code ? '[' + error.code + '] ' : '')
+                + (error && error.message ? error.message : String(error));
+              safeLog('error', 'Клонирование голоса упало', { reason: cloneExceptionReason });
+              return { ok: false, reason: cloneExceptionReason };
+            }
+          },
 
           ensureLongTextHistoryCapture: function() {
             if (window.__minimaxLongTextHistoryCapture?.installed) {
@@ -2361,9 +2663,16 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
                 if (task.audioId) return String(item.audio_id || '') === String(task.audioId);
                 if (!task.text) return false;
                 var audioId = String(item.audio_id || '');
+                if (claimedIds.has(audioId)) return false;
                 var itemText = String(item.text || '').replace(/\s+/g, ' ').trim();
                 var taskText = String(task.text || '').replace(/\s+/g, ' ').trim();
-                return itemText === taskText && !claimedIds.has(audioId);
+                if (itemText === taskText) return true;
+                // MiniMax history API caps long text to 10,000 characters
+                if (taskText.length > 5000 && itemText.length >= 1000) {
+                  return taskText.startsWith(itemText) || itemText.startsWith(taskText)
+                    || (taskText.slice(0, 500) === itemText.slice(0, 500));
+                }
+                return false;
               });
               if (!task.audioId && task.voiceName) {
                 candidates = candidates.filter(function(item) {
@@ -2373,9 +2682,14 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
                   expected = expected.replace(/\s+/g, ' ');
                   if (!expected) return true;
                   if (!actual) return false;
+                  var normActual = actual.replace(/^mp\s*\|\s*/i, '').replace(/^mp\s+/i, '');
+                  var normExpected = expected.replace(/^mp\s*\|\s*/i, '').replace(/^mp\s+/i, '');
                   return actual === expected
+                    || normActual === normExpected
                     || expected.indexOf(actual + ' -') === 0
-                    || actual.indexOf(expected + ' -') === 0;
+                    || actual.indexOf(expected + ' -') === 0
+                    || normExpected.indexOf(normActual + ' -') === 0
+                    || normActual.indexOf(normExpected + ' -') === 0;
                 });
               }
               candidates.sort(function(a, b) {
@@ -2844,6 +3158,17 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
         }).then((summary) => {
           sendResponse({ success: true, summary });
         }).catch((error) => sendResponse({ success: false, reason: error.message }));
+      } else if (request.action === 'clearLongTextStatus' || request.action === 'resetLongTextStatus') {
+        queueParallelOperation(async () => {
+          await loadLongTextState();
+          const activeStatuses = ['queued', 'submitting', 'awaiting_match', 'pending', 'ready', 'downloading'];
+          longTextState.tasks = (longTextState.tasks || []).filter((task) => activeStatuses.includes(task.status));
+          await saveLongTextState();
+          broadcastLongTextProgress();
+          return getLongTextSummary();
+        }).then((summary) => {
+          sendResponse({ success: true, summary });
+        }).catch((error) => sendResponse({ success: false, reason: error.message }));
       } else if (request.action === "getBatchStatus") {
         queueLegacyBatchOperation(async () => {
           await Promise.all([loadBatchState(), loadParallelBatchState()]);
@@ -2890,14 +3215,23 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
           sendResponse({ success: false, reason: error.message });
         });
       } else if (request.action === "startBatchProcessing") {
-        // 1. Команда от POPUP: Начать обработку списка файлов
         masterOperationQueue = masterOperationQueue.then(() =>
           extensionEnabledReady.then(() => {
             if (!extensionEnabled) return { success: false, reason: 'disabled' };
             console.log(`[Background] Получен пакет задач: ${request.jobs.length} файлов`);
             return queueParallelOperation(async () => {
               longTextStopRequested = false;
-              return startLongTextAwareBatch(request.jobs, request.tabId, false);
+              let tabId = request.tabId || sender.tab?.id;
+              if (!tabId) {
+                const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
+                tabId = tabs.find((t) => String(t.url || '').startsWith(MINIMAX_TTS_URL))?.id;
+              }
+              if (!tabId) {
+                const allTabs = await chrome.tabs.query({});
+                tabId = allTabs.find((t) => String(t.url || '').startsWith(MINIMAX_TTS_URL))?.id;
+              }
+              if (!tabId) return { success: false, reason: 'minimax_tab_not_found' };
+              return startLongTextAwareBatch(request.jobs, tabId, false);
             });
           })
         ).then(sendResponse).catch((error) => sendResponse({ success: false, reason: error.message }));
@@ -2905,10 +3239,20 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
         masterOperationQueue = masterOperationQueue.then(() =>
           extensionEnabledReady.then(() => {
             if (!extensionEnabled) return { success: false, reason: 'disabled' };
-            return queueParallelOperation(() => {
+            return queueParallelOperation(async () => {
               longTextStopRequested = false;
               const workerCount = Number(request.threadCount || request.workerCount || 2);
-              return startLongTextAwareBatch(request.jobs, request.tabId, true, workerCount);
+              let tabId = request.tabId || sender.tab?.id;
+              if (!tabId) {
+                const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
+                tabId = tabs.find((t) => String(t.url || '').startsWith(MINIMAX_TTS_URL))?.id;
+              }
+              if (!tabId) {
+                const allTabs = await chrome.tabs.query({});
+                tabId = allTabs.find((t) => String(t.url || '').startsWith(MINIMAX_TTS_URL))?.id;
+              }
+              if (!tabId) return { success: false, reason: 'minimax_tab_not_found' };
+              return startLongTextAwareBatch(request.jobs, tabId, true, workerCount);
             });
           })
         ).then(sendResponse).catch((error) => sendResponse({ success: false, reason: error.message }));
@@ -3581,7 +3925,11 @@ async function submitLongTextEntries(entries, tabId) {
                 voiceId: item.voiceId,
                 voiceName: item.selectedVoiceName,
                 submittedAt: item.submittedAt,
-                excludedAudioIds: [...(longTextState.baselineAudioIds || []), ...claimedAudioIds]
+                // Baseline ids are deliberately NOT excluded: MiniMax dedupes a
+                // re-submitted text and reuses its audio_id while refreshing
+                // update_time. Excluding that id left the task unmatched
+                // forever. Text + voice + submittedAt (with skew) is the guard.
+                excludedAudioIds: claimedAudioIds
               }))
             }, 30000);
             if (historyResponse?.success) {
@@ -3599,29 +3947,30 @@ async function submitLongTextEntries(entries, tabId) {
           || (task.submissionPhase == null && task.submissionStartedAt);
         task.status = wasDispatched ? 'awaiting_match' : 'error';
         task.error = error.message;
-        reconciliationRequired = wasDispatched;
+        if (wasDispatched) reconciliationRequired = true;
         if (task.submissionPhase === 'rejected') terminalFailure = task.error;
         DiagLog.error('longText', 'Long Text submit failed', { localId: task.localId, phase: task.submissionPhase, error: task.error });
       }
 
       await saveLongTextState();
       broadcastLongTextProgress();
-      if (longTextStopRequested && !reconciliationRequired && !terminalFailure) {
+      if (longTextStopRequested && !terminalFailure) {
         terminalFailure = 'Long Text submission stopped before the next task';
       }
-      if (reconciliationRequired || terminalFailure) {
+      if (terminalFailure) {
         for (const queuedTask of tasks.filter((item) => item.status === 'queued')) {
           queuedTask.status = 'error';
-          queuedTask.error = reconciliationRequired
-            ? 'Not submitted because an earlier Long Text task requires reconciliation'
-            : longTextStopRequested
-              ? 'Not submitted because Stop was requested'
-              : 'Not submitted because an earlier Long Text task was rejected';
+          queuedTask.error = longTextStopRequested
+            ? 'Not submitted because Stop was requested'
+            : 'Not submitted because an earlier Long Text task was rejected';
         }
         await saveLongTextState();
         broadcastLongTextProgress();
         break;
       }
+      // An unresolved submission (awaiting_match) does not block the rest of
+      // the batch: the remaining tasks carry distinct texts, so continuing
+      // cannot double-pay for the ambiguous one. It stays in History polling.
     }
   } finally {
     longTextState.isSubmitting = false;
@@ -3639,16 +3988,20 @@ async function submitLongTextEntries(entries, tabId) {
   if (restoreError) {
     throw new Error(`Long Text submitted, but regular mode was not restored: ${restoreError.message}`);
   }
-  if (reconciliationRequired) {
-    throw new Error('Long Text may have been accepted; History reconciliation is required before continuing');
-  }
-  if (terminalFailure) {
-    throw new Error(terminalFailure);
+  if (reconciliationRequired || terminalFailure) {
+    DiagLog.warn('longText', 'Long Text batch finished with unresolved tasks', {
+      reconciliationRequired,
+      terminalFailure,
+      awaiting: tasks.filter((task) => ['awaiting_match', 'pending'].includes(task.status)).length,
+      failed: tasks.filter((task) => task.status === 'error').length
+    });
   }
 
   return {
     submitted: tasks.filter((task) => task.status !== 'error').length,
-    failed: tasks.filter((task) => task.status === 'error').length
+    failed: tasks.filter((task) => task.status === 'error').length,
+    reconciliationRequired,
+    terminalFailure
   };
 }
 
@@ -3780,7 +4133,9 @@ async function pollLongTextTasks() {
         voiceId: task.voiceId,
         voiceName: task.selectedVoiceName,
         submittedAt: task.submittedAt,
-        excludedAudioIds: [...(longTextState.baselineAudioIds || []), ...claimedAudioIds]
+        // See submitLongTextEntries: a deduped MiniMax record reuses an id
+        // present in the baseline, so only ids claimed by this batch are excluded.
+        excludedAudioIds: claimedAudioIds
       }))
     }, 30000);
     if (!response?.success) {
@@ -3899,13 +4254,23 @@ async function saveParallelBatchState() {
 }
 
 function annotateParallelJobs(jobs) {
-  return (Array.isArray(jobs) ? jobs : []).map((job, jobIndex) => ({
-    ...job,
-    queue: (Array.isArray(job.queue) ? job.queue : []).map((entry, entryIndex) => ({
-      ...entry,
-      _parallelKey: entry._parallelKey || `${jobIndex}:${entryIndex}:${entry.id || 'entry'}`
-    }))
-  }));
+  return (Array.isArray(jobs) ? jobs : []).map((job, jobIndex) => {
+    const jobScriptName = job.scriptName || job.file?.name || (job.file?.scriptName) || null;
+    const jobLayout = job.downloadLayout || 'package';
+    return {
+      ...job,
+      scriptName: jobScriptName,
+      downloadLayout: jobLayout,
+      queue: (Array.isArray(job.queue) ? job.queue : []).map((entry, entryIndex) => ({
+        ...entry,
+        scriptName: entry.scriptName || jobScriptName,
+        downloadLayout: entry.downloadLayout || jobLayout,
+        sourceFileName: entry.sourceFileName || job.file?.name,
+        sourceFileBaseName: entry.sourceFileBaseName || (jobScriptName ? sanitizeFilename(jobScriptName) : null),
+        _parallelKey: entry._parallelKey || `${jobIndex}:${entryIndex}:${entry.id || 'entry'}`
+      }))
+    };
+  });
 }
 
 // SYNC:parallel_batch — реализация в parallel_batch.js.
@@ -3914,21 +4279,24 @@ const __pb_buildPlan = parallel_batch.buildParallelPlan;
 // SYNC:parallel_batch — реализация в parallel_batch.js.
 const __pb_getQueueSnapshot = parallel_batch.getParallelQueueSnapshot;
 
-async function waitForParallelTab(tabId, timeoutMs = 30000) {
+async function waitForParallelTab(tabId, timeoutMs = 35000) {
+  if (!tabId) {
+    throw new Error('waitForParallelTab: tabId не передан');
+  }
   const startedAt = Date.now();
   while (Date.now() - startedAt < timeoutMs) {
     try {
       const tab = await chrome.tabs.get(tabId);
-      if (tab.status === 'complete') {
-        const health = await sendTabMessageWithTimeout(tabId, { action: 'parallelHealthCheck' }, 7000);
+      if (tab) {
+        const health = await sendTabMessageWithTimeout(tabId, { action: 'parallelHealthCheck' }, 4000);
         if (health?.success) return health;
       }
     } catch (error) {
-      // Content script may not be injected yet.
+      // Content script may not be ready yet.
     }
     await sleep(500);
   }
-  throw new Error('Вторая вкладка MiniMax не готова');
+  throw new Error(`Вторичная вкладка MiniMax не готова (tabId: ${tabId})`);
 }
 
 async function closeTabSafely(tabId) {
@@ -4200,11 +4568,25 @@ async function prepareParallelBatchProcessing(jobs, primaryTabId, requestedWorke
     throw new Error('automation_already_running');
   }
 
+  if (!primaryTabId) {
+    const allTabs = await chrome.tabs.query({});
+    const mmTab = allTabs.find((t) => String(t.url || '').startsWith(MINIMAX_TTS_URL) || String(t.pendingUrl || '').startsWith(MINIMAX_TTS_URL));
+    primaryTabId = mmTab?.id;
+  }
+  if (!primaryTabId) {
+    throw new Error('Основная вкладка MiniMax не найдена');
+  }
   const targetWorkerCount = Math.max(2, Math.min(4, Number(requestedWorkerCount || 2)));
   const originalJobs = annotateParallelJobs(jobs);
   const plan = buildParallelPlan(originalJobs, targetWorkerCount);
-  if (!plan.ok) throw new Error(plan.reason);
-
+  if (!plan.ok) {
+    DiagLog.error('parallel', 'Не удалось построить параллельный план', { reason: plan.reason });
+    throw new Error(plan.reason);
+  }
+  DiagLog.info('parallel', 'Построен параллельный план', {
+    targetWorkerCount,
+    workers: plan.workers.map((w, idx) => ({ index: idx + 1, name: w.name, entriesCount: w.queue.length }))
+  });
   const secondaryTabs = [];
   const secondaryTabIds = [];
   try {
@@ -4226,10 +4608,12 @@ async function prepareParallelBatchProcessing(jobs, primaryTabId, requestedWorke
       startedAt: Date.now()
     };
     await saveParallelBatchState();
+    DiagLog.info('parallel', 'Вторичные вкладки созданы', { secondaryTabIds });
 
     for (const tabId of secondaryTabIds) {
       await waitForParallelTab(tabId);
     }
+    DiagLog.info('parallel', 'Все вторичные вкладки загружены');
 
     await assertDirectTtsCapability(primaryTabId);
     for (const tabId of secondaryTabIds) {
@@ -4245,15 +4629,32 @@ async function prepareParallelBatchProcessing(jobs, primaryTabId, requestedWorke
       lastProgressAt: Date.now()
     }));
 
-    await Promise.all(workers.map((worker) => {
+    await Promise.all(workers.map((worker, index) => {
       const firstEntry = worker.queue[0];
+      DiagLog.info('parallel', `Preflight воркера #${index + 1}`, {
+        workerName: worker.name,
+        tabId: worker.tabId,
+        voiceId: firstEntry?.voiceId,
+        voiceName: firstEntry?.voiceName,
+        language: firstEntry?.language
+      });
       return sendTabMessageWithTimeout(worker.tabId, {
         action: 'prepareParallelWorker',
-        voiceId: firstEntry.voiceId,
-        voiceName: firstEntry.voiceName,
-        language: firstEntry.language || 'Auto'
+        voiceId: firstEntry?.voiceId,
+        voiceName: firstEntry?.voiceName,
+        language: firstEntry?.language || 'Auto'
       }, 60000).then((response) => {
-        if (!response?.success) throw new Error(response?.reason || 'Worker preflight failed');
+        if (!response?.success) {
+          const reason = response?.reason || 'Worker preflight failed';
+          DiagLog.error('parallel', `Сбой preflight воркера #${index + 1}`, {
+            workerName: worker.name,
+            tabId: worker.tabId,
+            voiceName: firstEntry?.voiceName,
+            reason
+          });
+          throw new Error(reason);
+        }
+        DiagLog.info('parallel', `Preflight воркера #${index + 1} успешен`, { tabId: worker.tabId });
       });
     }));
 
@@ -4264,6 +4665,10 @@ async function prepareParallelBatchProcessing(jobs, primaryTabId, requestedWorke
     await saveParallelBatchState();
     return { runId, originalJobs, secondaryTabs, secondaryTabIds, secondaryTab: secondaryTabs[0] || null, workers };
   } catch (error) {
+    DiagLog.error('parallel', 'Критическая ошибка подготовки параллельного режима', {
+      reason: error?.message || 'unknown',
+      stack: error?.stack
+    });
     await Promise.allSettled(secondaryTabIds.map((id) => closeTabSafely(id)));
     parallelBatchState = __pb_getDefaultState();
     await saveParallelBatchState();
@@ -4556,6 +4961,11 @@ async function startLongTextAwareBatch(jobs, tabId, useParallel, requestedThread
     DiagLog.warn('batch', 'History reconciliation skipped before start', { reason: error?.message || 'unknown' });
   }
   if (batchState.isRunning || parallelBatchState.isRunning || getLongTextSummary().hasActive) {
+    DiagLog.error('batch', 'Запуск отклонён: автоматизация уже выполняется', {
+      batchIsRunning: batchState.isRunning,
+      parallelIsRunning: parallelBatchState.isRunning,
+      hasActiveLongText: getLongTextSummary().hasActive
+    });
     return { success: false, reason: 'automation_already_running' };
   }
   const { longTextEntries, regularJobs } = partitionLongTextJobs(jobs);
@@ -4570,6 +4980,7 @@ async function startLongTextAwareBatch(jobs, tabId, useParallel, requestedThread
       try {
         preparedParallel = await prepareParallelBatchProcessing(regularJobs, tabId, requestedThreadCount);
       } catch (error) {
+        DiagLog.error('parallel', 'Сбой запуска параллельного режима', { reason: error.message, stack: error.stack });
         return { success: false, parallel: false, reason: error.message };
       }
     }

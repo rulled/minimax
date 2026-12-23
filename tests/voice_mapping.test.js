@@ -123,3 +123,15 @@ test('терпимость к имени не склеивает разных д
   assert.equal(res.status, 'ambiguous');
   assert.equal(res.candidates.length, 2);
 });
+
+test('чужой ID карточки жёстко исключает голос даже если это единственный доктор', () => {
+  const voices = [voice('mp | Доктор 71468678 Tossaporn')];
+  const resSame = vm.resolveVoice('Доктор(71468678)', 'TH', voices);
+  assert.equal(resSame.status, 'ok');
+  assert.equal(resSame.voice.voiceName, 'mp | Доктор 71468678 Tossaporn');
+
+  const resOther = vm.resolveVoice('Доктор(71468826)', 'MS', voices);
+  assert.equal(resOther.status, 'missing');
+  assert.equal(resOther.voice, null);
+  assert.equal(resOther.candidates.length, 0);
+});

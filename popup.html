@@ -38,7 +38,7 @@
     * { box-sizing: border-box; }
 
     body {
-      width: 380px;
+      width: 420px;
       font-family: "Space Grotesk", "IBM Plex Sans", "Segoe UI", sans-serif;
       background: radial-gradient(120% 80% at 10% 0%, rgba(79, 140, 255, 0.18) 0%, rgba(14, 16, 18, 0) 45%),
                   radial-gradient(120% 80% at 90% 10%, rgba(255, 140, 70, 0.14) 0%, rgba(14, 16, 18, 0) 40%),
@@ -642,12 +642,14 @@
     .voice-mapping-controls {
       width: 100%;
       display: flex;
-      gap: 8px;
+      gap: 6px;
       align-items: center;
+      min-width: 0;
     }
 
     .voice-mapping-input {
       flex: 1;
+      min-width: 0;
       background: #11151a;
       border: 1px solid var(--md-sys-color-outline);
       border-radius: 8px;
@@ -655,15 +657,56 @@
       color: var(--md-sys-color-on-surface);
       font-size: 12px;
       font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
+      text-overflow: ellipsis;
     }
 
     .voice-mapping-input:focus { border-color: rgba(37, 99, 235, 0.6); outline: none; }
 
     .voice-mapping-clear {
       flex: 0 0 auto;
-      min-width: 72px;
-      padding: 6px 10px;
+      width: 28px;
+      min-width: 28px;
+      height: 28px;
+      padding: 0;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 13px;
+      line-height: 1;
+      border-radius: 8px;
+      color: var(--md-sys-color-on-surface-variant);
+      cursor: pointer;
     }
+    .voice-mapping-clear:hover {
+      color: var(--md-sys-color-error);
+      border-color: rgba(255, 138, 138, 0.4);
+    }
+
+    .voice-mapping-clone-btn {
+      flex: 0 0 auto;
+      padding: 5px 8px;
+      font-size: 11px;
+      font-weight: 500;
+      white-space: nowrap;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      border-radius: 8px;
+    }
+
+    .voice-mapping-clone-status {
+      font-size: 11px;
+      color: var(--md-sys-color-on-surface-variant);
+      width: 100%;
+      display: none;
+      line-height: 1.4;
+      word-break: break-word;
+    }
+
+    .voice-mapping-clone-status.active { display: block; }
+    .voice-mapping-clone-status.success { color: var(--md-sys-color-primary); display: block; }
+    .voice-mapping-clone-status.error { color: var(--md-sys-color-error); display: block; }
 
     .voice-source-controls {
       display: flex;
@@ -1249,7 +1292,7 @@
           <section class="card">
             <div class="form-group">
               <label>настройка голосов (для всех файлов)</label>
-              <div id="voiceMappingList" style="display: flex; flex-direction: column; gap: 8px; max-height: 250px; overflow-y: auto;"></div>
+              <div id="voiceMappingList" style="display: flex; flex-direction: column; gap: 8px; max-height: 250px; overflow-y: auto; overflow-x: hidden;"></div>
               <div id="voiceMappingInspectionStatus" class="voice-source-status"></div>
             </div>
           </section>
@@ -1291,6 +1334,7 @@
         <p id="multiStatus" style="opacity: 0; transition: opacity 0.3s;"></p>
         <section id="parallelProgressCard" class="card parallel-progress-card" aria-live="polite">
           <div class="card-title" id="parallelProgressTitle">Параллельный режим</div>
+          <div id="parallelProgressSummary" class="parallel-progress-summary"></div>
           <div class="parallel-progress-track"><div id="parallelProgressFill" class="parallel-progress-fill"></div></div>
           <div id="parallelWorkersGrid" class="parallel-workers-grid"></div>
           <div id="parallelTerminalReason" class="voice-source-status"></div>

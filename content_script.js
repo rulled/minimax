@@ -1,6 +1,10 @@
-﻿// Храним состояние расширения
-let extensionEnabled = false;
+﻿// Идемпотентная защита от повторного внедрения скрипта
+if (typeof window !== 'undefined') {
+  window.__minimaxContentScriptInjected = true;
+}
 
+// Храним состояние расширения
+var extensionEnabled = false;
 // Глобальные ошибки контент-скрипта — в диагностический журнал (diag_log.js грузится раньше по манифесту)
 window.addEventListener('error', (event) => {
   try {
@@ -12,22 +16,21 @@ window.addEventListener('unhandledrejection', (event) => {
     DiagLog.error('content', 'Unhandled rejection', { reason: event.reason?.message || String(event.reason) });
   } catch (_) {}
 });
-let isInitialized = false;
-let automationOverrideIndex = null;
-let automationOverrideSpeaker = null; 
-let automationOverrideScriptName = null; 
-let currentAutomationMode = 'single'; 
-
+var isInitialized = false;
+var automationOverrideIndex = null;
+var automationOverrideSpeaker = null; 
+var automationOverrideScriptName = null; 
+var currentAutomationMode = 'single'; 
 // Сохранение пропущенных записей
-let skippedEntriesBuffer = [];
-const MAX_ENTRY_ATTEMPTS = 3;
-const AUTOMATION_HEARTBEAT_MS = 45000;
+var skippedEntriesBuffer = [];
+var MAX_ENTRY_ATTEMPTS = 3;
+var AUTOMATION_HEARTBEAT_MS = 45000;
 // Код MiniMax 2600018 — «Your request is too frequent». Приходит ДО списания
 // (disposition='rejected', ledger освобождается), поэтому реплику можно
 // безопасно переотправить. Наблюдение 25.09: паузы ~10 с хватает.
-const RATE_LIMIT_CODE = 2600018;
-const RATE_LIMIT_WAIT_MS = 10000;
-const RATE_LIMIT_MAX_ATTEMPTS = 20;
+var RATE_LIMIT_CODE = 2600018;
+var RATE_LIMIT_WAIT_MS = 10000;
+var RATE_LIMIT_MAX_ATTEMPTS = 20;
 
 function isRateLimitRejection(result) {
     if (!result) return false;
@@ -47,7 +50,7 @@ async function initialize() {
   }
 }
 
-const initializationReady = initialize();
+var initializationReady = initialize();
 
 chrome.storage.onChanged.addListener((changes, area) => {
   if (area === 'local' && changes.extensionEnabled) {
@@ -81,8 +84,8 @@ function sanitizeFilenamePart(value) {
     .slice(0, 100);
 }
 
-let lastClickTime = 0;
-const CLICK_DEBOUNCE_MS = 300;
+var lastClickTime = 0;
+var CLICK_DEBOUNCE_MS = 300;
 
 async function handleClick(event) {
   // --- ВАЖНЫЙ ФИКС: Игнорируем клики от робота ---
@@ -174,7 +177,7 @@ document.addEventListener('click', handleClick, true);
 // AUTOMATION CLASS
 // ============================================
 
-let automation = null;
+var automation = null;
 
 chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
   if (request.action === 'startAutomation') {
@@ -273,17 +276,25 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
   }
   if (request.action === 'parallelHealthCheck') {
     if (!automation) automation = new VoiceoverAutomation();
-    Promise.all([
-      automation.waitForElement('[data-slate-editor="true"]', 5000),
-      automation.findGenerateButton()
-    ]).then(([editor, generateButton]) => {
-      sendResponse({
-        success: !!editor && !!generateButton,
-        editorReady: !!editor,
-        generateReady: !!generateButton,
-        url: location.href
-      });
-    }).catch((error) => sendResponse({ success: false, reason: error.message }));
+    (async () => {
+      try {
+        const editor = await automation.waitForElement('[data-slate-editor="true"]', 15000);
+        let generateButton = await automation.findGenerateButton();
+        if (!generateButton) {
+          await automation.sleep(800);
+          generateButton = await automation.findGenerateButton();
+        }
+        sendResponse({
+          success: !!editor,
+          ok: !!editor,
+          editorReady: !!editor,
+          generateReady: !!generateButton,
+          url: location.href
+        });
+      } catch (error) {
+        sendResponse({ success: false, reason: error?.message || 'health_check_failed' });
+      }
+    })();
     return true;
   }
   if (request.action === 'prepareParallelWorker') {
@@ -406,9 +417,16 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
       .catch((error) => sendResponse({ success: false, reason: error.message }));
     return true;
   }
+  if (request.action === 'createVoiceClone') {
+    if (!automation) automation = new VoiceoverAutomation();
+    automation.createVoiceClone(request.options || request)
+      .then((result) => sendResponse({ success: !!result?.ok, ...result }))
+      .catch((error) => sendResponse({ success: false, reason: error.message }));
+    return true;
+  }
 });
 
-class VoiceoverAutomation {
+var VoiceoverAutomation = class VoiceoverAutomation {
     constructor() {
         this.queue = [];
         this.currentIndex = 0;
@@ -426,6 +444,8 @@ class VoiceoverAutomation {
         this.longTextCancellationRequested = false;
         this.longTextInFlight = false;
         this.startDelayMs = 0;
+        this.maxPaidRetriesPerQueue = 3;
+        this.paidRetriesUsed = 0;
         
         this.selectors = {
             textarea: '[data-slate-editor="true"]',
@@ -462,11 +482,20 @@ class VoiceoverAutomation {
     }
 
     async prepareParallelWorker(voiceName, voiceId, language) {
-        const editor = await this.waitForElement('[data-slate-editor="true"]', 5000);
-        const generateButton = await this.findGenerateButton();
-        if (!editor || !generateButton) throw new Error('MiniMax editor is not ready');
+        DiagLog.info('parallel', 'Воркер начинает подготовку', { voiceName, voiceId, language });
+        const editor = await this.waitForElement('[data-slate-editor="true"]', 25000);
+        let generateButton = await this.findGenerateButton();
+        if (!generateButton) {
+            await this.sleep(1000);
+            generateButton = await this.findGenerateButton();
+        }
+        if (!editor || !generateButton) {
+            DiagLog.error('parallel', 'Эдитор MiniMax не готов во вкладке воркера', { hasEditor: !!editor, hasButton: !!generateButton });
+            throw new Error('MiniMax editor is not ready');
+        }
         if (voiceName || voiceId) await this.switchVoice(voiceName || voiceId, voiceId);
         if (language) await this.ensureLanguage(language);
+        DiagLog.info('parallel', 'Воркер успешно подготовлен', { voiceName, voiceId, language });
     }
 
     startHeartbeat() {
@@ -580,6 +609,14 @@ class VoiceoverAutomation {
     async listMyVoices() {
         return this.callBridge('listMyVoices');
     }
+    async createVoiceClone(options) {
+        if (!this._voiceCloneChain) this._voiceCloneChain = Promise.resolve();
+        const run = () => this.callBridgeTimed(60000, 'createVoiceClone', options);
+        const resultPromise = this._voiceCloneChain.then(run, run);
+        this._voiceCloneChain = resultPromise.catch(() => {});
+        return resultPromise;
+    }
+
 
     async inspectVoiceMappingPlan(plan) {
         const result = await this.listMyVoices();
@@ -843,6 +880,7 @@ class VoiceoverAutomation {
         this.queue = entries.map(e => ({ ...e, status: 'pending', attempt: 0 }));
         this.currentIndex = 0;
         this.skippedEntries = []; 
+        this.paidRetriesUsed = 0;
         this.notifyProgress();
         this.log('Queue set:', this.queue.length);
     }
@@ -1316,16 +1354,103 @@ class VoiceoverAutomation {
                     await this.sleep(2000);
                     continue;
                 }
+                if (entry.paidSubmissionStarted && !entry.submissionRejected && this.isRunning) {
+                    if (!entry._historyChecked && typeof this.reconcileDirectAudioWithHistory === 'function') {
+                        entry._historyChecked = true;
+                        try {
+                            const historyRecord = await this.reconcileDirectAudioWithHistory(entry, entry.submittedAt);
+                            if (historyRecord && historyRecord.audioUrl) {
+                                this.log(`Direct audio recovered from History in catch (${historyRecord.audioId})`);
+                                const fileNameBase = entry.originalTag || entry.speaker || 'dictor';
+                                const downloadRes = await chrome.runtime.sendMessage({
+                                    action: "downloadFile",
+                                    url: historyRecord.audioUrl,
+                                    forceSpeaker: fileNameBase,
+                                    scriptName: entry.scriptName || null,
+                                    forceIndex: entry.downloadIndex || entry.speakerIndex || null,
+                                    downloadLayout: entry.downloadLayout || null,
+                                    sourceFileName: entry.sourceFileName || null,
+                                    sourceFileBaseName: entry.sourceFileBaseName || null,
+                                    submissionId: entry.submissionId
+                                });
+                                if (downloadRes?.success) {
+                                    entry.status = 'completed';
+                                    entry.paidSubmissionStarted = false;
+                                    delete entry.error;
+                                    delete entry._historyChecked;
+                                    DiagLog.info('entry', 'Реплика готова (восстановлена из History)', {
+                                        workerId: this.workerId,
+                                        speaker: entry.speaker,
+                                        voiceId: entry.voiceId,
+                                        charCount: String(entry.text || '').length
+                                    });
+                                    this.notifyProgress();
+                                    this.currentIndex++;
+                                    await this.sleep(1000);
+                                    continue;
+                                }
+                            }
+                        } catch (hErr) {
+                            this.log(`History check in catch error: ${hErr.message}`);
+                        }
+                    }
+
+                    const maxPaidRetries = Number(this.maxPaidRetriesPerQueue || 3);
+                    const currentPaidRetries = Number(this.paidRetriesUsed || 0);
+                    if (currentPaidRetries < maxPaidRetries) {
+                        this.paidRetriesUsed = currentPaidRetries + 1;
+                        const retryNum = this.paidRetriesUsed;
+
+                        this.log(`Paid retry ${retryNum}/${maxPaidRetries} for entry #${this.currentIndex + 1} (${entry.speaker}): ${error.message}`);
+                        DiagLog.warn('entry', 'Повтор платной генерации после сбоя или таймаута', {
+                            workerId: this.workerId,
+                            speaker: entry.speaker,
+                            voiceId: entry.voiceId,
+                            paidRetryAttempt: retryNum,
+                            maxPaidRetriesPerQueue: maxPaidRetries,
+                            charCount: String(entry.text || '').length,
+                            error: error.message
+                        });
+
+                        if (entry.submissionId) {
+                            try {
+                                await chrome.runtime.sendMessage({
+                                    action: 'completeRegularSubmission',
+                                    submissionId: entry.submissionId
+                                });
+                            } catch (ledgerErr) {}
+                        }
+                        if (this.runId) {
+                            try {
+                                await chrome.runtime.sendMessage({
+                                    action: 'releasePaidSubmission',
+                                    runId: this.runId,
+                                    workerId: this.workerId,
+                                    parallelKey: entry._parallelKey
+                                });
+                            } catch (parallelErr) {}
+                        }
+
+                        entry.paidSubmissionStarted = false;
+                        entry.submissionRejected = false;
+                        entry.status = 'pending';
+                        delete entry.error;
+                        delete entry._historyChecked;
+                        delete entry.submissionId;
+                        delete entry.submittedAt;
+
+                        this.notifyProgress();
+                        await this.sleep(2000);
+                        continue;
+                    }
+                }
+
                 entry.status = 'error';
                 entry.error = entry.paidSubmissionStarted
-                    ? `Generation may have been accepted; not retried: ${error.message}`
+                    ? `Generation may have been accepted; not retried (paid retries exhausted ${this.paidRetriesUsed || 0}/${this.maxPaidRetriesPerQueue || 3}): ${error.message}`
                     : error.message;
                 this.notifyProgress();
                 this.currentIndex++;
-                // Фатально останавливаемся только на реально неоднозначной оплате
-                // («возможно, списалось» — нужна сверка с History). Любая другая
-                // ошибка (отказ, лимит, DOM) не должна убивать остаток очереди:
-                // 25.09 одна такая ошибка стоила 28 блоков.
                 if (entry.paidSubmissionStarted && !entry.submissionRejected) {
                     throw new Error(entry.error);
                 }
@@ -1493,10 +1618,10 @@ class VoiceoverAutomation {
             // which receives (text, signature, voiceId, requestedTimeout).
             const textLen = String(entry.text || '').length;
             // Динамический расчет времени:
-            // 1. Базовый запас на очередь сервера и холодный коннект: 90 с
+            // 1. Базовый запас на очередь сервера и холодный коннект: 120 с (с запасом для 3-4 потоков)
             // 2. Время на стриминг аудио: ~80 мс на символ (12-13 симв/с)
-            // 3. Для 50 симв -> 94 с; для 1000 симв -> 170 с; для 4900 симв -> ~452 с (~7.5 мин).
-            const generationTimeout = Math.max(90000, Math.min(600000, Math.ceil(textLen * 80) + 60000));
+            // 3. Для 50 симв -> 124 с; для 1000 симв -> 200 с; для 4900 симв -> ~482 с (~8 мин).
+            const generationTimeout = Math.max(120000, Math.min(600000, Math.ceil(textLen * 80) + 90000));
             directResult = await this.callDirectBridge(
                 'generateDirectAudio',
                 entry.text,
@@ -1543,7 +1668,7 @@ class VoiceoverAutomation {
                 }
                 throw new Error(`Direct generation was not sent: ${directResult?.reason || directResult?.disposition || 'unknown'}`);
             } else if (!directResult?.ok) {
-                DiagLog.warn('direct', 'Прямая отправка в неоднозначном состоянии — нужна сверка с History', {
+                DiagLog.warn('direct', 'Прямая отправка в неоднозначном состоянии — сверка с History', {
                     speaker: entry.speaker,
                     disposition: directResult?.disposition,
                     code: directResult?.code ?? null,
@@ -1571,10 +1696,45 @@ class VoiceoverAutomation {
                     // Лимит частоты — не «неоднозначное состояние»: запрос отклонён
                     // до списания. Помечаем для повтора в processQueue.
                     if (isRateLimitRejection(directResult)) entry.rateLimited = true;
+                    throw new Error(`Direct generation rejected by MiniMax: ${directResult?.reason || directResult?.disposition || 'unknown'}`);
                 }
-                throw new Error(directResult?.disposition === 'rejected'
-                    ? `Direct generation rejected by MiniMax: ${directResult?.reason || directResult?.disposition || 'unknown'}`
-                    : `Direct generation may have been accepted: ${directResult?.reason || directResult?.disposition || 'unknown'}`);
+
+                // Сверка с History перед объявлением фатальной ошибки:
+                // Сервер MiniMax мог успешно завершить генерацию вопреки таймауту сокета/моста.
+                let historyRecord = null;
+                entry._historyChecked = true;
+                try {
+                    historyRecord = await this.reconcileDirectAudioWithHistory(entry, submittedAt);
+                } catch (historyErr) {
+                    this.log(`Reconciliation check failed: ${historyErr.message}`);
+                }
+
+                if (historyRecord && historyRecord.audioUrl) {
+                    this.log(`Direct audio recovered from History (${historyRecord.audioId})`);
+                    const fileNameBase = entry.originalTag || entry.speaker || 'dictor';
+                    const downloadRes = await chrome.runtime.sendMessage({
+                        action: "downloadFile",
+                        url: historyRecord.audioUrl,
+                        forceSpeaker: fileNameBase,
+                        scriptName: entry.scriptName || null,
+                        forceIndex: entry.downloadIndex || entry.speakerIndex || null,
+                        downloadLayout: entry.downloadLayout || null,
+                        sourceFileName: entry.sourceFileName || null,
+                        sourceFileBaseName: entry.sourceFileBaseName || null,
+                        submissionId
+                    });
+                    if (!downloadRes || !downloadRes.success) {
+                        throw new Error(`History recovery download failed: ${downloadRes?.reason || 'unknown error'}`);
+                    }
+                    entry.status = 'ready';
+                    entry.paidSubmissionStarted = false;
+                    delete entry._historyChecked;
+                    this.notifyProgress();
+                    this.log(`Processed via History recovery: Speaker=${entry.speaker} [OK]`);
+                    return;
+                }
+
+                throw new Error(`Direct generation may have been accepted: ${directResult?.reason || directResult?.disposition || 'unknown'}`);
             } else {
                 this.log(`Direct audio completed (${directResult.size || 0} bytes)`);
                 DiagLog.info('direct', 'Генерация готова', {
@@ -1662,14 +1822,15 @@ class VoiceoverAutomation {
                 new Promise((_, reject) => setTimeout(() => reject(new Error('bridge_timeout')), timeout))
             ]);
             if (!response || !response.success) {
-                this.error('Bridge call failed: ' + (response && response.reason || 'unknown'));
-                return null;
+                const reason = response && response.reason ? response.reason : 'unknown';
+                this.error('Bridge call failed: ' + reason);
+                return { ok: false, reason: reason };
             }
             return response.result;
         } catch (error) {
             if (error?.message === 'bridge_timeout') {
                 this.error('Bridge call failed: bridge_timeout');
-                return null;
+                return { ok: false, reason: 'bridge_timeout' };
             }
             throw error;
         }
@@ -1686,10 +1847,15 @@ class VoiceoverAutomation {
         let timeoutMs = 15000;
         let passArgs = args;
         if (args.length > 0 && typeof args[args.length - 1] === 'number') {
-            timeoutMs = Math.max(1000, args[args.length - 1]);
+            const requestedTimeout = Math.max(1000, args[args.length - 1]);
             if (['generateDirectAudio', 'submitDirectLongText'].includes(action)) {
                 passArgs = args;
+                // Даём мосту isolated world запас (+15 с) поверх внутреннего таймаута операции,
+                // чтобы MAIN world успел завершить сокет/таймер и вернуть структурный ответ,
+                // а не срубать вызов моста по bridge_timeout в ту же миллисекунду.
+                timeoutMs = requestedTimeout + 15000;
             } else {
+                timeoutMs = requestedTimeout;
                 passArgs = args.slice(0, -1);
             }
         }
@@ -1722,6 +1888,43 @@ class VoiceoverAutomation {
             return { ok: false, disposition: 'accepted_unknown', reason: error?.message || 'direct_bridge_response_failed' };
         }
     }
+    async reconcileDirectAudioWithHistory(entry, submittedAt) {
+        this.log(`Checking History for in-doubt entry (Speaker=${entry.speaker})...`);
+        DiagLog.info('direct', 'Запуск сверки с History после неоднозначного ответа', {
+            speaker: entry.speaker,
+            voiceId: entry.voiceId,
+            submittedAt
+        });
+        const task = {
+            localId: entry.submissionId || 'direct-recon',
+            text: entry.text,
+            voiceName: entry.voiceName || entry.speaker || '',
+            voiceId: entry.voiceId || '',
+            submittedAt: submittedAt || Date.now()
+        };
+        for (let attempt = 1; attempt <= 3; attempt++) {
+            await this.sleep(attempt === 1 ? 3000 : 4000);
+            try {
+                const historyResult = await this.queryLongTextHistory([task], 15000);
+                if (historyResult && Array.isArray(historyResult.matches)) {
+                    const match = historyResult.matches.find(m => m.localId === task.localId);
+                    if (match?.record && match.record.audioUrl && Number(match.record.status) === 0) {
+                        this.log(`Found direct audio in History: ${match.record.audioId}`);
+                        DiagLog.info('direct', 'Аудио успешно найдено в History при сверке!', {
+                            audioId: match.record.audioId,
+                            audioUrl: match.record.audioUrl,
+                            attempt
+                        });
+                        return match.record;
+                    }
+                }
+            } catch (err) {
+                this.log(`History check attempt ${attempt} error: ${err.message}`);
+            }
+        }
+        return null;
+    }
+
 
     // --- ОЧИСТКА Slate перед следующей репликой ---
     async clearText() {

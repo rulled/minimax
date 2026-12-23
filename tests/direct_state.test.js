@@ -197,3 +197,70 @@ test('обход лимита 2600018: пауза использует ранд�
   const rateLimitSleep = sleepDurations.find((ms) => ms >= 10000 && ms <= 12500);
   assert.ok(rateLimitSleep != null, `Ожидалась пауза между 10000 и 12500 мс, получено: ${JSON.stringify(sleepDurations)}`);
 });
+test('callDirectBridge: к таймауту прямого транспорта добавляется запас 15 с', async () => {
+  const { automation, sandbox } = loadAutomation();
+  let requestedDelay = null;
+  sandbox.setTimeout = (fn, delay) => {
+    requestedDelay = delay;
+    return 1;
+  };
+  sandbox.chrome.runtime.sendMessage = async () => ({
+    success: true,
+    result: { ok: true }
+  });
+
+  const res = await automation.callDirectBridge('generateDirectAudio', 'text', 'sig', 'voice', 90000);
+  assert.equal(requestedDelay, 105000, 'Таймаут моста должен быть 90000 + 15000 = 105000 мс');
+  assert.equal(res.ok, true);
+});
+
+test('reconcileDirectAudioWithHistory: находит запись в History и возвращает audioUrl', async () => {
+  const { automation } = loadAutomation();
+  automation.sleep = async () => {};
+  automation.queryLongTextHistory = async (tasks, timeout) => {
+    return {
+      ok: true,
+      matches: [
+        {
+          localId: tasks[0].localId,
+          record: {
+            audioId: 'audio-12345',
+            status: 0,
+            audioUrl: 'https://cdn.minimax.io/test.mp3',
+            updateTime: Date.now(),
+            voiceName: 'test-voice'
+          }
+        }
+      ]
+    };
+  };
+
+  const entry = {
+    speaker: 'Отзыв 3 мужчина(ES)',
+    text: 'Antes el sexo era rapido',
+    voiceId: '448113455116453',
+    submissionId: 'test-sub-1'
+  };
+
+  const record = await automation.reconcileDirectAudioWithHistory(entry, Date.now() - 30000);
+  assert.ok(record != null, 'Должна вернуться запись из History');
+  assert.equal(record.audioId, 'audio-12345');
+  assert.equal(record.audioUrl, 'https://cdn.minimax.io/test.mp3');
+});
+
+test('reconcileDirectAudioWithHistory: возвращает null, если в History нет совпадений', async () => {
+  const { automation } = loadAutomation();
+  automation.sleep = async () => {};
+  automation.queryLongTextHistory = async () => {
+    return { ok: true, matches: [] };
+  };
+
+  const entry = {
+    speaker: 'Отзыв 3 мужчина(ES)',
+    text: 'Несуществующий текст',
+    voiceId: '448113455116453'
+  };
+
+  const record = await automation.reconcileDirectAudioWithHistory(entry, Date.now());
+  assert.equal(record, null, 'Если в History пусто, должен вернуться null');
+});

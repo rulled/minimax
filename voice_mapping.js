@@ -117,9 +117,19 @@
     const nameTokens = [...new Set(speakerTokens.filter((token) => !/^\d+$/.test(token) && !roleWords.has(token)))];
     matches = narrow(matches, nameTokens);
 
+    /* Жёстко исключаем голоса с чужим ID карточки: если у спикера задан ID (>=4 цифр),
+       голос с ДРУГИМ числовым ID не может подходить спикеру. */
+    const speakerCardIds = new Set(speakerTokens.filter((token) => /^\d{4,}$/.test(token)));
+    if (speakerCardIds.size > 0) {
+      matches = matches.filter((voice) => {
+        const voiceCardIds = tokens(voice?.voiceName).filter((token) => /^\d{4,}$/.test(token));
+        if (voiceCardIds.length === 0) return true;
+        return voiceCardIds.some((id) => speakerCardIds.has(id));
+      });
+    }
+
     const idTokens = [...new Set(speakerTokens.filter((token) => /^\d+$/.test(token)))];
     matches = narrow(matches, projectId ? [...tokens(projectId), ...idTokens] : idTokens);
-
     if (languageCode) matches = narrow(matches, tokens(languageCode));
 
     return matches;
